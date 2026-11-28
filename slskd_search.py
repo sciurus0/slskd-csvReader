@@ -23,6 +23,7 @@ from slskd_config import (
     MAX_RETRIES,
     POLL_INTERVAL,
     RATE_LIMIT_DELAY,
+    SEARCH_ERROR_COOLDOWN_SECONDS,
     SEARCH_TIMEOUT,
     initial_circuit_breaker_state,
     make_headers,
@@ -41,6 +42,7 @@ _poll_interval = POLL_INTERVAL
 _max_polls = MAX_POLLS
 _circuit_breaker_threshold = CIRCUIT_BREAKER_THRESHOLD
 _circuit_breaker_timeout = CIRCUIT_BREAKER_TIMEOUT
+_search_error_cooldown_seconds = SEARCH_ERROR_COOLDOWN_SECONDS
 _excluded_extensions = list(EXCLUDED_EXTENSIONS)
 _allowed_formats = list(ALLOWED_FORMATS)
 _circuit_breaker_state = initial_circuit_breaker_state()
@@ -60,11 +62,12 @@ def configure_search_context(
     circuit_breaker_timeout: int,
     excluded_extensions: List[str],
     allowed_formats: List[str],
+    search_error_cooldown_seconds: float = SEARCH_ERROR_COOLDOWN_SECONDS,
 ) -> None:
     """Configure runtime values used by search/ranking logic."""
     global _host, _api_path, _headers, _rate_limit_delay, _max_retries, _search_timeout
     global _poll_interval, _max_polls, _circuit_breaker_threshold, _circuit_breaker_timeout
-    global _excluded_extensions, _allowed_formats
+    global _search_error_cooldown_seconds, _excluded_extensions, _allowed_formats
 
     _host = host
     _api_path = api_path
@@ -76,6 +79,7 @@ def configure_search_context(
     _max_polls = max_polls
     _circuit_breaker_threshold = circuit_breaker_threshold
     _circuit_breaker_timeout = circuit_breaker_timeout
+    _search_error_cooldown_seconds = search_error_cooldown_seconds
     _excluded_extensions = excluded_extensions
     _allowed_formats = allowed_formats
 
@@ -97,63 +101,35 @@ def _search_job_complete(data: Dict[str, Any]) -> bool:
 
 
 def _is_http_conflict(exc: BaseException) -> bool:
-    """True when SLSKD rejected a new search because too many are retained (HTTP 409)."""
+    """True when SLSKD rejected a new search (HTTP 409 Conflict)."""
     if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
         return exc.response.status_code == 409
     return False
+
+
+def _search_state_needs_cooldown(state: Optional[str]) -> bool:
+    """True for terminal states that leave SLSKD briefly unwilling to start another search."""
+    s = (state or "").lower()
+    return any(tok in s for tok in ("errored", "cancelled", "canceled", "failed"))
+
+
+async def _cooldown_after_bad_search(state: Optional[str]) -> None:
+    if not _search_state_needs_cooldown(state):
+        return
+    if _search_error_cooldown_seconds <= 0:
+        return
+    logger.info(
+        "Search ended %r; waiting %.1fs before next search",
+        state,
+        _search_error_cooldown_seconds,
+    )
+    await asyncio.sleep(_search_error_cooldown_seconds)
 
 
 async def _run_in_thread(func, *args, **kwargs):
     loop = asyncio.get_event_loop()
     with concurrent.futures.ThreadPoolExecutor() as pool:
         return await loop.run_in_executor(pool, lambda: func(*args, **kwargs))
-
-
-async def delete_search_job(job_id: str) -> None:
-    """Remove a finished search from SLSKD so the search history does not fill up."""
-    if not job_id:
-        return
-    url = f"{_host.rstrip('/')}{_api_path}/searches/{job_id}"
-    try:
-        resp = await _run_in_thread(
-            requests.delete, url, headers=_headers, timeout=_search_timeout
-        )
-        if resp.status_code not in (200, 204, 404):
-            logger.warning(
-                "Failed to delete search %s: HTTP %s", job_id, resp.status_code
-            )
-    except Exception as e:
-        logger.warning("Failed to delete search %s: %s", job_id, e)
-
-
-async def purge_completed_searches() -> int:
-    """Delete completed/errored search jobs. Returns how many deletes were attempted."""
-    list_url = f"{_host.rstrip('/')}{_api_path}/searches"
-    try:
-        resp = await _run_in_thread(
-            requests.get, list_url, headers=_headers, timeout=_search_timeout
-        )
-        resp.raise_for_status()
-        payload = resp.json()
-    except Exception as e:
-        logger.warning("Failed to list searches for purge: %s", e)
-        return 0
-
-    searches = payload if isinstance(payload, list) else []
-    deleted = 0
-    for item in searches:
-        if not isinstance(item, dict):
-            continue
-        if not _search_job_complete(item):
-            continue
-        sid = item.get("id") or item.get("Id")
-        if not sid:
-            continue
-        await delete_search_job(str(sid))
-        deleted += 1
-    if deleted:
-        logger.info("Purged %d completed search job(s) from SLSKD", deleted)
-    return deleted
 
 
 async def _fetch_search_responses(job_id: str) -> List[Dict[str, Any]]:
@@ -201,6 +177,7 @@ async def poll_responses_async(job_id):
                     last_state,
                     response_count,
                 )
+                await _cooldown_after_bad_search(last_state)
                 return results
         except Exception as e:
             logger.warning(f"Error during polling: {e}")
@@ -211,6 +188,7 @@ async def poll_responses_async(job_id):
             _max_polls,
             len(latest_inline),
         )
+        await _cooldown_after_bad_search(last_state)
         return latest_inline
 
     try:
@@ -221,17 +199,19 @@ async def poll_responses_async(job_id):
                 _max_polls,
                 len(results),
             )
+        await _cooldown_after_bad_search(last_state)
         return results
     except Exception as e:
         logger.warning(f"Error fetching responses after poll limit: {e}")
+        await _cooldown_after_bad_search(last_state)
         return []
 
 
 async def search_slskd_async(pattern):
     """Run a search with timeout and retry logic.
 
-    Always deletes the SLSKD search job afterward. Leftover completed searches cause
-    HTTP 409 on new POSTs and trip the circuit breaker mid-queue.
+    Keeps SLSKD search history. After Errored/Cancelled/Failed searches (or HTTP 409),
+    waits briefly before the next POST so SLSKD can accept another search.
     """
     post_url = f"{_host.rstrip('/')}{_api_path}/searches"
     logger.info(f"⬢ POST {post_url} payload: {{'SearchText': '{pattern}'}}")
@@ -251,7 +231,6 @@ async def search_slskd_async(pattern):
 
     retries = 0
     while retries <= _max_retries:
-        job_id = None
         try:
             resp = await asyncio.wait_for(
                 _run_in_thread(
@@ -280,9 +259,12 @@ async def search_slskd_async(pattern):
             logger.warning(
                 f"Search operation error for '{pattern}': {e}. Retry {retries+1}/{_max_retries+1}"
             )
-            if _is_http_conflict(e):
-                # SLSKD keeps finished searches until retention expires; purge so POST can proceed.
-                await purge_completed_searches()
+            if _is_http_conflict(e) and _search_error_cooldown_seconds > 0:
+                logger.info(
+                    "Search POST conflict (409); waiting %.1fs before retry",
+                    _search_error_cooldown_seconds,
+                )
+                await asyncio.sleep(_search_error_cooldown_seconds)
             retries += 1
             _circuit_breaker_state["consecutive_errors"] += 1
 
@@ -302,9 +284,6 @@ async def search_slskd_async(pattern):
                 return []
 
             await asyncio.sleep(_rate_limit_delay * (2**retries))
-        finally:
-            if job_id:
-                await delete_search_job(str(job_id))
 
     return []
 
