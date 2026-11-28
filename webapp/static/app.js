@@ -7,6 +7,13 @@
   const authBanner = document.getElementById("auth-banner");
   const authDetail = document.getElementById("auth-detail");
   const reauthCommand = document.getElementById("reauth-command");
+  const ledRun = document.getElementById("led-run");
+  const ledRunLabel = document.getElementById("led-run-label");
+  const ledSpotify = document.getElementById("led-spotify");
+  const ledSpotifyLabel = document.getElementById("led-spotify-label");
+  const themeToggle = document.getElementById("theme-toggle");
+  const THEME_KEY = "playlist-downloader-theme";
+  const THEMES = ["dark", "light", "system"];
   const runButtons = () => document.querySelectorAll(
     "button[id^='btn-'], button[data-action], button[data-playlist-action], #refresh-library, #save-library-selection, #library-select-all, #library-select-none, #copy-reauth"
   );
@@ -15,6 +22,27 @@
   let playlists = [];
   let library = [];
   let busy = false;
+
+  function applyTheme(theme) {
+    const next = THEMES.includes(theme) ? theme : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    try { localStorage.setItem(THEME_KEY, next); } catch (_) { /* ignore */ }
+    if (themeToggle) {
+      themeToggle.textContent = "Theme: " + next;
+      themeToggle.setAttribute("aria-pressed", next === "light" ? "true" : "false");
+    }
+  }
+
+  function initTheme() {
+    let saved = "dark";
+    try { saved = localStorage.getItem(THEME_KEY) || "dark"; } catch (_) { /* ignore */ }
+    applyTheme(saved);
+  }
+
+  function setLed(el, labelEl, state, label) {
+    if (el) el.setAttribute("data-state", state);
+    if (labelEl) labelEl.textContent = label;
+  }
 
   function showMessage(text, kind) {
     message.hidden = !text;
@@ -113,6 +141,19 @@
     }
     statusBody.textContent = lines.join("\n");
     renderAuth(token);
+
+    if (data.active_run) {
+      setLed(ledRun, ledRunLabel, "run", "RUN " + (data.active_run.action || "ACTIVE").toUpperCase());
+    } else {
+      setLed(ledRun, ledRunLabel, "idle", "RUN IDLE");
+    }
+    if (token.ok) {
+      setLed(ledSpotify, ledSpotifyLabel, "ok", "SPOTIFY OK");
+    } else if (token && Object.keys(token).length) {
+      setLed(ledSpotify, ledSpotifyLabel, "error", "SPOTIFY REAUTH");
+    } else {
+      setLed(ledSpotify, ledSpotifyLabel, "unknown", "SPOTIFY —");
+    }
 
     const focus = data.active_run || (data.recent_runs && data.recent_runs[0]);
     if (focus) {
@@ -458,9 +499,19 @@
     el.addEventListener("change", updatePipelineButtons);
   });
 
+  if (themeToggle) {
+    themeToggle.addEventListener("click", () => {
+      const cur = document.documentElement.getAttribute("data-theme") || "dark";
+      const idx = THEMES.indexOf(cur);
+      applyTheme(THEMES[(idx + 1) % THEMES.length]);
+    });
+  }
+
+  initTheme();
   refreshStatus().catch((e) => {
     statusBody.textContent = String(e);
     showMessage(String(e), "error");
+    setLed(ledRun, ledRunLabel, "error", "RUN ERROR");
   });
   loadPlaylists();
 })();

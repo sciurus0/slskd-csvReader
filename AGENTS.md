@@ -2,10 +2,14 @@
 
 Python tooling that pipelines CSV / Spotify playlist tracks into an [slskd](https://github.com/slskd/slskd) download queue over HTTP.
 
+**Product UI name:** Playlist Downloader (`webapp/`).  
+**Design system:** cassette-futurism
+
 ## Layout
 
 - Active development tree: this directory (`DEV`). Production copy: sibling `PROD/`.
 - Does **not** contain the slskd daemon; it expects an HTTP API (local default `http://localhost:5030`).
+- Operator console: `webapp/` (FastAPI + static desk). Brand as **Playlist Downloader**; cassette-futurism amber CRT (D002) with viewport-aware shell (D001).
 
 ## Local setup
 

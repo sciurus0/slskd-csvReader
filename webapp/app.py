@@ -104,7 +104,7 @@ class SlskdRunRequest(BaseModel):
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="slskd-csvReader", version="0.2.0")
+    app = FastAPI(title="Playlist Downloader", version="0.2.0")
 
     @app.get("/api/health")
     def health() -> Dict[str, Any]:
