@@ -96,16 +96,72 @@ def _search_job_complete(data: Dict[str, Any]) -> bool:
     return "completed" in state.lower()
 
 
+def _is_http_conflict(exc: BaseException) -> bool:
+    """True when SLSKD rejected a new search because too many are retained (HTTP 409)."""
+    if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
+        return exc.response.status_code == 409
+    return False
+
+
+async def _run_in_thread(func, *args, **kwargs):
+    loop = asyncio.get_event_loop()
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        return await loop.run_in_executor(pool, lambda: func(*args, **kwargs))
+
+
+async def delete_search_job(job_id: str) -> None:
+    """Remove a finished search from SLSKD so the search history does not fill up."""
+    if not job_id:
+        return
+    url = f"{_host.rstrip('/')}{_api_path}/searches/{job_id}"
+    try:
+        resp = await _run_in_thread(
+            requests.delete, url, headers=_headers, timeout=_search_timeout
+        )
+        if resp.status_code not in (200, 204, 404):
+            logger.warning(
+                "Failed to delete search %s: HTTP %s", job_id, resp.status_code
+            )
+    except Exception as e:
+        logger.warning("Failed to delete search %s: %s", job_id, e)
+
+
+async def purge_completed_searches() -> int:
+    """Delete completed/errored search jobs. Returns how many deletes were attempted."""
+    list_url = f"{_host.rstrip('/')}{_api_path}/searches"
+    try:
+        resp = await _run_in_thread(
+            requests.get, list_url, headers=_headers, timeout=_search_timeout
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+    except Exception as e:
+        logger.warning("Failed to list searches for purge: %s", e)
+        return 0
+
+    searches = payload if isinstance(payload, list) else []
+    deleted = 0
+    for item in searches:
+        if not isinstance(item, dict):
+            continue
+        if not _search_job_complete(item):
+            continue
+        sid = item.get("id") or item.get("Id")
+        if not sid:
+            continue
+        await delete_search_job(str(sid))
+        deleted += 1
+    if deleted:
+        logger.info("Purged %d completed search job(s) from SLSKD", deleted)
+    return deleted
+
+
 async def _fetch_search_responses(job_id: str) -> List[Dict[str, Any]]:
     """Fetch results from the responses endpoint (canonical list when a search finishes)."""
     responses_url = f"{_host.rstrip('/')}{_api_path}/searches/{job_id}/responses"
-    with concurrent.futures.ThreadPoolExecutor() as pool:
-        resp = await asyncio.get_event_loop().run_in_executor(
-            pool,
-            lambda: requests.get(
-                responses_url, headers=_headers, timeout=_search_timeout
-            ),
-        )
+    resp = await _run_in_thread(
+        requests.get, responses_url, headers=_headers, timeout=_search_timeout
+    )
     resp.raise_for_status()
     return _responses_from_search_payload(resp.json())
 
@@ -121,13 +177,9 @@ async def poll_responses_async(job_id):
             await asyncio.sleep(_poll_interval)
 
         try:
-            with concurrent.futures.ThreadPoolExecutor() as pool:
-                resp = await asyncio.get_event_loop().run_in_executor(
-                    pool,
-                    lambda: requests.get(
-                        state_url, headers=_headers, timeout=_search_timeout
-                    ),
-                )
+            resp = await _run_in_thread(
+                requests.get, state_url, headers=_headers, timeout=_search_timeout
+            )
             resp.raise_for_status()
             data = resp.json()
             if not isinstance(data, dict):
@@ -176,7 +228,11 @@ async def poll_responses_async(job_id):
 
 
 async def search_slskd_async(pattern):
-    """Run a search with timeout and retry logic."""
+    """Run a search with timeout and retry logic.
+
+    Always deletes the SLSKD search job afterward. Leftover completed searches cause
+    HTTP 409 on new POSTs and trip the circuit breaker mid-queue.
+    """
     post_url = f"{_host.rstrip('/')}{_api_path}/searches"
     logger.info(f"⬢ POST {post_url} payload: {{'SearchText': '{pattern}'}}")
 
@@ -195,20 +251,18 @@ async def search_slskd_async(pattern):
 
     retries = 0
     while retries <= _max_retries:
+        job_id = None
         try:
-            with concurrent.futures.ThreadPoolExecutor() as pool:
-                resp = await asyncio.wait_for(
-                    asyncio.get_event_loop().run_in_executor(
-                        pool,
-                        lambda: requests.post(
-                            post_url,
-                            json={"SearchText": pattern},
-                            headers=_headers,
-                            timeout=_search_timeout,
-                        ),
-                    ),
+            resp = await asyncio.wait_for(
+                _run_in_thread(
+                    requests.post,
+                    post_url,
+                    json={"SearchText": pattern},
+                    headers=_headers,
                     timeout=_search_timeout,
-                )
+                ),
+                timeout=_search_timeout,
+            )
             resp.raise_for_status()
             data = resp.json()
             job_id = data.get("id") or data.get("SearchId")
@@ -226,6 +280,9 @@ async def search_slskd_async(pattern):
             logger.warning(
                 f"Search operation error for '{pattern}': {e}. Retry {retries+1}/{_max_retries+1}"
             )
+            if _is_http_conflict(e):
+                # SLSKD keeps finished searches until retention expires; purge so POST can proceed.
+                await purge_completed_searches()
             retries += 1
             _circuit_breaker_state["consecutive_errors"] += 1
 
@@ -245,6 +302,9 @@ async def search_slskd_async(pattern):
                 return []
 
             await asyncio.sleep(_rate_limit_delay * (2**retries))
+        finally:
+            if job_id:
+                await delete_search_job(str(job_id))
 
     return []
 
