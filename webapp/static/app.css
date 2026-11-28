@@ -400,9 +400,7 @@ html[data-theme="light"] .app-header h1 {
 /* Job status (Maintenance desk style) */
 .panel-job-status {
   border-color: var(--brass);
-  position: sticky;
-  top: 0.5rem;
-  z-index: 5;
+  /* Not sticky: a sticky pane sits above scrolled controls and steals clicks. */
 }
 
 .job-meta-row {
