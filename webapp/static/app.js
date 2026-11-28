@@ -1,6 +1,7 @@
 (() => {
   const statusBody = document.getElementById("status-body");
   const logBody = document.getElementById("log-body");
+  const logFocusLabel = document.getElementById("log-focus-label");
   const message = document.getElementById("message");
   const playlistList = document.getElementById("playlist-list");
   const libraryList = document.getElementById("library-list");
@@ -12,6 +13,12 @@
   const ledSpotify = document.getElementById("led-spotify");
   const ledSpotifyLabel = document.getElementById("led-spotify-label");
   const themeToggle = document.getElementById("theme-toggle");
+  const jobPill = document.getElementById("job-pill");
+  const jobPillText = document.getElementById("job-pill-text");
+  const jobPillSpinner = jobPill ? jobPill.querySelector(".spinner") : null;
+  const jobLine = document.getElementById("job-line");
+  const jobIdEl = document.getElementById("job-id");
+  const runHistory = document.getElementById("run-history");
   const THEME_KEY = "playlist-downloader-theme";
   const THEMES = ["dark", "light", "system"];
   const runButtons = () => document.querySelectorAll(
@@ -22,6 +29,9 @@
   let playlists = [];
   let library = [];
   let busy = false;
+  let focusRunId = null;
+  let focusWasRunning = false;
+  let recentRuns = [];
 
   function applyTheme(theme) {
     const next = THEMES.includes(theme) ? theme : "dark";
@@ -48,6 +58,105 @@
     message.hidden = !text;
     message.textContent = text || "";
     message.className = "message" + (kind ? " " + kind : "");
+  }
+
+  function formatWhen(ts) {
+    if (ts == null || !Number.isFinite(Number(ts))) return "";
+    try {
+      return new Date(Number(ts) * 1000).toLocaleString();
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function renderJobStatus(run) {
+    const status = run ? (run.status || "idle") : "idle";
+    const action = run ? (run.action || "run") : "";
+    if (jobPill) {
+      jobPill.className = "status-pill " + status;
+    }
+    if (jobPillText) jobPillText.textContent = status;
+    if (jobPillSpinner) {
+      const spin = status === "running" || status === "starting" || status === "queued";
+      jobPillSpinner.hidden = !spin;
+    }
+    if (!run) {
+      if (jobLine) {
+        jobLine.textContent = "No run yet — start a pipeline or ops action.";
+        jobLine.className = "job-line muted";
+      }
+      if (jobIdEl) {
+        jobIdEl.hidden = true;
+        jobIdEl.textContent = "";
+      }
+      if (logFocusLabel) logFocusLabel.textContent = "—";
+      setLed(ledRun, ledRunLabel, "idle", "RUN IDLE");
+      return;
+    }
+    const exit =
+      run.returncode != null && run.returncode !== undefined
+        ? " · exit " + run.returncode
+        : "";
+    if (jobLine) {
+      jobLine.textContent = action + exit;
+      jobLine.className = "job-line";
+    }
+    if (jobIdEl) {
+      jobIdEl.hidden = false;
+      jobIdEl.textContent = run.id || "";
+    }
+    if (logFocusLabel) {
+      logFocusLabel.textContent = status.toUpperCase() + " · " + action;
+    }
+    if (status === "running" || status === "starting" || status === "queued") {
+      setLed(ledRun, ledRunLabel, "run", "RUN " + String(action).toUpperCase());
+    } else if (status === "failed") {
+      setLed(ledRun, ledRunLabel, "error", "RUN FAILED");
+    } else if (status === "succeeded") {
+      setLed(ledRun, ledRunLabel, "ok", "RUN OK");
+    } else {
+      setLed(ledRun, ledRunLabel, "idle", "RUN IDLE");
+    }
+  }
+
+  function renderHistory(runs, selectedId) {
+    recentRuns = runs || [];
+    if (!runHistory) return;
+    if (!recentRuns.length) {
+      runHistory.innerHTML = '<li class="muted">No runs yet.</li>';
+      return;
+    }
+    runHistory.innerHTML = "";
+    recentRuns.forEach((run) => {
+      const li = document.createElement("li");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const st = run.status || "idle";
+      btn.className = "run-history-item " + st + (run.id === selectedId ? " selected" : "");
+      btn.dataset.runId = run.id;
+      const top = document.createElement("div");
+      top.className = "run-history-top";
+      const name = document.createElement("span");
+      name.className = "run-history-name";
+      name.textContent = run.action || run.id;
+      const pill = document.createElement("span");
+      pill.className = "status-pill " + st;
+      pill.textContent = st;
+      top.appendChild(name);
+      top.appendChild(pill);
+      const when = document.createElement("span");
+      when.className = "run-history-time";
+      when.textContent = formatWhen(run.finished_at || run.started_at);
+      btn.appendChild(top);
+      btn.appendChild(when);
+      btn.addEventListener("click", () => {
+        focusRunId = run.id;
+        refreshLog(run.id, { announce: false, selectOnly: true }).catch(() => {});
+        renderHistory(recentRuns, focusRunId);
+      });
+      li.appendChild(btn);
+      runHistory.appendChild(li);
+    });
   }
 
   function numOrNull(id) {
@@ -115,10 +224,7 @@
     reauthCommand.textContent = token.reauth_command || "NAS_HOST=nas bash scripts/nas-spotify-reauth.sh";
   }
 
-  async function refreshStatus() {
-    const res = await fetch("/api/status");
-    if (!res.ok) throw new Error("status " + res.status);
-    const data = await res.json();
+  function renderWorkspace(data) {
     const saved = data.saved_playlists || {};
     const ckpt = data.checkpoint || {};
     const token = data.spotify_token || {};
@@ -141,12 +247,6 @@
     }
     statusBody.textContent = lines.join("\n");
     renderAuth(token);
-
-    if (data.active_run) {
-      setLed(ledRun, ledRunLabel, "run", "RUN " + (data.active_run.action || "ACTIVE").toUpperCase());
-    } else {
-      setLed(ledRun, ledRunLabel, "idle", "RUN IDLE");
-    }
     if (token.ok) {
       setLed(ledSpotify, ledSpotifyLabel, "ok", "SPOTIFY OK");
     } else if (token && Object.keys(token).length) {
@@ -154,36 +254,83 @@
     } else {
       setLed(ledSpotify, ledSpotifyLabel, "unknown", "SPOTIFY —");
     }
+  }
 
-    const focus = data.active_run || (data.recent_runs && data.recent_runs[0]);
+  async function refreshStatus() {
+    const res = await fetch("/api/status");
+    if (!res.ok) throw new Error("status " + res.status);
+    const data = await res.json();
+    renderWorkspace(data);
+
+    const recent = data.recent_runs || [];
+    const active = data.active_run || null;
+    const focus =
+      active ||
+      (focusRunId && recent.find((r) => r.id === focusRunId)) ||
+      recent[0] ||
+      null;
+
     if (focus) {
-      await refreshLog(focus.id);
-      if (focus.status === "running") schedulePoll(focus.id);
-      else clearPoll();
+      focusRunId = focus.id;
+      renderHistory(recent, focusRunId);
+      await refreshLog(focus.id, { announce: false });
+      if (focus.status === "running" || (active && active.id === focus.id)) {
+        schedulePoll(focus.id);
+      } else {
+        clearPoll();
+      }
     } else {
+      focusRunId = null;
+      renderHistory(recent, null);
+      renderJobStatus(null);
       logBody.textContent = "(none)";
       clearPoll();
     }
-    setBusy(!!data.active_run);
+    setBusy(!!active);
   }
 
-  async function refreshLog(runId) {
+  async function refreshLog(runId, { announce = false, selectOnly = false } = {}) {
     const res = await fetch("/api/runs/" + encodeURIComponent(runId));
     if (!res.ok) return;
     const data = await res.json();
+    focusRunId = data.id || runId;
     const header =
       "[" + data.status + "] " + data.action + " " + data.id +
       (data.returncode != null ? " exit=" + data.returncode : "") +
       "\n\n";
     logBody.textContent = header + (data.log_tail || "(empty log)");
-    if (data.status !== "running") {
+    renderJobStatus(data);
+    renderHistory(recentRuns, focusRunId);
+
+    const isActive = data.status === "running" || data.status === "starting" || data.status === "queued";
+    if (isActive) {
+      focusWasRunning = true;
+      setBusy(true);
+      schedulePoll(runId);
+      return;
+    }
+
+    if (selectOnly) {
       clearPoll();
-      setBusy(false);
+      return;
+    }
+
+    clearPoll();
+    setBusy(false);
+    if (announce || focusWasRunning) {
       showMessage(
         data.status === "succeeded" ? "Run finished OK" : "Run failed (see log)",
         data.status === "succeeded" ? "ok" : "error"
       );
-      await refreshStatusQuiet();
+      focusWasRunning = false;
+      try {
+        const st = await fetch("/api/status");
+        if (st.ok) {
+          const payload = await st.json();
+          renderWorkspace(payload);
+          renderHistory(payload.recent_runs || [], focusRunId);
+        }
+      } catch (_) { /* ignore */ }
     }
   }
 
@@ -193,7 +340,9 @@
 
   function schedulePoll(runId) {
     clearPoll();
-    pollTimer = setInterval(() => { refreshLog(runId).catch(() => {}); }, 2000);
+    pollTimer = setInterval(() => {
+      refreshLog(runId, { announce: true }).catch(() => {});
+    }, 2000);
   }
 
   function clearPoll() {
@@ -292,6 +441,8 @@
     if (confirmLabel && !confirmLive(confirmLabel)) return;
     showMessage("Starting…");
     setBusy(true);
+    focusWasRunning = true;
+    renderJobStatus({ status: "starting", action: "starting", id: "…" });
     const res = await fetch(path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -299,19 +450,31 @@
     });
     const data = await res.json().catch(() => ({}));
     if (res.status === 409) {
-      showMessage(data.detail || "Busy", "error");
+      showMessage(data.detail || "Busy — another run is already active", "error");
       setBusy(true);
       await refreshStatus();
       return;
     }
     if (!res.ok) {
       showMessage(data.detail || ("HTTP " + res.status), "error");
+      renderJobStatus({ status: "failed", action: "start", id: "", returncode: res.status });
+      focusWasRunning = false;
       setBusy(false);
       return;
     }
-    showMessage("Started " + data.action + " (" + data.id + ")");
+    focusRunId = data.id;
+    showMessage("Running “" + data.action + "”…", null);
+    renderJobStatus({
+      status: "running",
+      action: data.action,
+      id: data.id,
+    });
+    renderHistory(
+      [{ status: "running", action: data.action, id: data.id, started_at: Date.now() / 1000 }].concat(recentRuns),
+      focusRunId
+    );
     schedulePoll(data.id);
-    await refreshLog(data.id);
+    await refreshLog(data.id, { announce: false });
   }
 
   function pipelineBody(forceDry) {

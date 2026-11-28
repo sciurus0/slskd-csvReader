@@ -53,9 +53,21 @@
         </p>
       </section>
 
+      <section id="job-status" class="panel panel-job-status" aria-live="polite">
+        <div class="job-meta-row">
+          <h2>Job status</h2>
+          <span id="job-pill" class="status-pill idle">
+            <span class="spinner" hidden aria-hidden="true"></span>
+            <span id="job-pill-text">idle</span>
+          </span>
+        </div>
+        <p id="job-line" class="job-line muted">No run yet — start a pipeline or ops action.</p>
+        <p id="job-id" class="job-id muted" hidden></p>
+      </section>
+
       <section id="status" class="panel panel-status">
         <div class="panel-head">
-          <h2>Status</h2>
+          <h2>Workspace</h2>
           <button type="button" data-action="refresh" class="secondary small">Refresh</button>
         </div>
         <pre id="status-body" class="readout">Loading…</pre>
@@ -187,8 +199,19 @@
 
       <p id="message" class="message" role="status" aria-live="polite" hidden></p>
 
+      <section class="panel panel-history">
+        <h2>Recent runs</h2>
+        <p class="panel-hint">Select a run to load its log. Active runs poll every few seconds.</p>
+        <ul id="run-history" class="run-history" aria-live="polite">
+          <li class="muted">No runs yet.</li>
+        </ul>
+      </section>
+
       <section class="panel panel-log">
-        <h2>Active / last run log</h2>
+        <div class="panel-head">
+          <h2>Run log</h2>
+          <span id="log-focus-label" class="muted-caption">—</span>
+        </div>
         <pre id="log-body" class="readout log-readout">(none)</pre>
       </section>
     </div>
