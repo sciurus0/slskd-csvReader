@@ -497,7 +497,15 @@ html[data-theme="light"] .app-header h1 {
   font-weight: 600;
 }
 
+.busy-lock {
+  margin: 0 0 0.35rem;
+  font-size: 0.8rem;
+  font-family: var(--font-caption);
+  letter-spacing: 0.02em;
+}
+
 .job-line.muted,
+.busy-lock.muted,
 .job-id,
 .muted-caption {
   color: var(--fg-muted);

@@ -60,8 +60,10 @@
             <span class="spinner" hidden aria-hidden="true"></span>
             <span id="job-pill-text">idle</span>
           </span>
+          <button type="button" id="cancel-job" class="secondary small" hidden>Cancel job</button>
         </div>
         <p id="job-line" class="job-line muted">No run yet — start a pipeline or ops action.</p>
+        <p id="busy-lock" class="busy-lock muted" hidden>Desk locked — cancel to start something else</p>
         <p id="job-id" class="job-id muted" hidden></p>
         <div id="confirm-bar" class="confirm-bar" hidden>
           <p id="confirm-text" class="confirm-text"></p>
