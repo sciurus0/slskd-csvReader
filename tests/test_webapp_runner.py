@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -101,6 +103,46 @@ class TestRunnerCommands(unittest.TestCase):
             self.assertIn("--batch-size", slskd)
             self.assertIn("5", slskd)
             self.assertIn("--debug", slskd)
+
+
+class TestRunCancel(unittest.TestCase):
+    def tearDown(self) -> None:
+        # Clear any leftover single-flight state between tests.
+        with runner._LOCK:
+            runner._ACTIVE = None
+            runner._PROCESSES.clear()
+            runner._CANCEL_REQUESTED.clear()
+
+    def test_cancel_kills_process_group_and_marks_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            with mock.patch.dict(os.environ, {"CSVREADER_WORKSPACE": str(ws)}, clear=False):
+                rec = runner.start_run(
+                    "sleep",
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                )
+                # Wait until Popen is registered.
+                deadline = time.time() + 2.0
+                while time.time() < deadline:
+                    with runner._LOCK:
+                        if rec.id in runner._PROCESSES:
+                            break
+                    time.sleep(0.05)
+                with runner._LOCK:
+                    self.assertIn(rec.id, runner._PROCESSES)
+
+                cancelled = runner.cancel_run(rec.id)
+                self.assertIsNotNone(cancelled)
+                assert cancelled is not None
+                self.assertEqual(cancelled.status, "failed")
+                self.assertNotEqual(cancelled.returncode, 0)
+                self.assertIsNotNone(cancelled.finished_at)
+                self.assertIsNone(runner.get_active())
+
+                again = runner.cancel_run(rec.id)
+                self.assertIsNotNone(again)
+                assert again is not None
+                self.assertEqual(again.status, "failed")
 
 
 if __name__ == "__main__":

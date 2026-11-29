@@ -17,6 +17,8 @@
   const jobPillText = document.getElementById("job-pill-text");
   const jobPillSpinner = jobPill ? jobPill.querySelector(".spinner") : null;
   const jobLine = document.getElementById("job-line");
+  const busyLock = document.getElementById("busy-lock");
+  const cancelJobBtn = document.getElementById("cancel-job");
   const jobIdEl = document.getElementById("job-id");
   const runHistory = document.getElementById("run-history");
   const confirmBar = document.getElementById("confirm-bar");
@@ -28,6 +30,7 @@
   const runButtons = () => document.querySelectorAll(
     "button[id^='btn-'], button[data-action], button[data-playlist-action], #refresh-library, #save-library-selection, #library-select-all, #library-select-none, #copy-reauth"
   );
+  const BUSY_TITLE = "Desk locked — cancel the running job first";
 
   let pollTimer = null;
   let playlists = [];
@@ -234,10 +237,21 @@
 
   function setBusy(isBusy) {
     busy = isBusy;
+    if (busyLock) busyLock.hidden = !isBusy;
+    if (cancelJobBtn) {
+      cancelJobBtn.hidden = !isBusy;
+      cancelJobBtn.disabled = false;
+    }
     runButtons().forEach((btn) => {
       if (btn.dataset.action === "refresh" || btn.id === "copy-reauth") return;
       if (btn.classList.contains("tab")) return;
+      if (btn.id === "cancel-job") return;
       btn.disabled = isBusy;
+      if (isBusy) {
+        btn.title = BUSY_TITLE;
+      } else if (btn.title === BUSY_TITLE) {
+        btn.title = "";
+      }
     });
     playlistList.querySelectorAll("input").forEach((cb) => { cb.disabled = isBusy; });
     libraryList.querySelectorAll("input").forEach((cb) => { cb.disabled = isBusy; });
@@ -253,7 +267,44 @@
       if (!btn) return;
       const block = busy || (needsSaved && !anyEnabled && sel === "saved");
       btn.disabled = block;
-      btn.title = block && !busy && needsSaved ? "Enable at least one saved playlist" : "";
+      if (busy) {
+        btn.title = BUSY_TITLE;
+      } else if (block && needsSaved) {
+        btn.title = "Enable at least one saved playlist";
+      } else {
+        btn.title = "";
+      }
+    });
+  }
+
+  async function cancelActiveJob() {
+    if (!focusRunId) {
+      showMessage("No active run to cancel.", "error");
+      return;
+    }
+    if (cancelJobBtn) cancelJobBtn.disabled = true;
+    try {
+      const res = await fetch("/api/runs/" + encodeURIComponent(focusRunId) + "/cancel", {
+        method: "POST",
+      });
+      if (!res.ok) {
+        const detail = await res.text();
+        throw new Error(detail || ("cancel " + res.status));
+      }
+      const data = await res.json();
+      showMessage("Cancel requested — unlocking desk.", "ok");
+      renderJobStatus(data);
+      await refreshLog(data.id || focusRunId, { announce: false });
+      await refreshStatus();
+    } catch (err) {
+      showMessage("Cancel failed: " + (err && err.message ? err.message : err), "error");
+      if (cancelJobBtn && busy) cancelJobBtn.disabled = false;
+    }
+  }
+
+  if (cancelJobBtn) {
+    cancelJobBtn.addEventListener("click", () => {
+      cancelActiveJob();
     });
   }
 

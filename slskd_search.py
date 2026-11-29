@@ -25,6 +25,8 @@ from slskd_config import (
     RATE_LIMIT_DELAY,
     SEARCH_ERROR_COOLDOWN_SECONDS,
     SEARCH_TIMEOUT,
+    SOULSEEK_LOGIN_POLL_SECONDS,
+    SOULSEEK_LOGIN_WAIT_SECONDS,
     initial_circuit_breaker_state,
     make_headers,
     API_KEY,
@@ -43,6 +45,8 @@ _max_polls = MAX_POLLS
 _circuit_breaker_threshold = CIRCUIT_BREAKER_THRESHOLD
 _circuit_breaker_timeout = CIRCUIT_BREAKER_TIMEOUT
 _search_error_cooldown_seconds = SEARCH_ERROR_COOLDOWN_SECONDS
+_soulseek_login_poll_seconds = SOULSEEK_LOGIN_POLL_SECONDS
+_soulseek_login_wait_seconds = SOULSEEK_LOGIN_WAIT_SECONDS
 _excluded_extensions = list(EXCLUDED_EXTENSIONS)
 _allowed_formats = list(ALLOWED_FORMATS)
 _circuit_breaker_state = initial_circuit_breaker_state()
@@ -63,11 +67,14 @@ def configure_search_context(
     excluded_extensions: List[str],
     allowed_formats: List[str],
     search_error_cooldown_seconds: float = SEARCH_ERROR_COOLDOWN_SECONDS,
+    soulseek_login_poll_seconds: float = SOULSEEK_LOGIN_POLL_SECONDS,
+    soulseek_login_wait_seconds: float = SOULSEEK_LOGIN_WAIT_SECONDS,
 ) -> None:
     """Configure runtime values used by search/ranking logic."""
     global _host, _api_path, _headers, _rate_limit_delay, _max_retries, _search_timeout
     global _poll_interval, _max_polls, _circuit_breaker_threshold, _circuit_breaker_timeout
     global _search_error_cooldown_seconds, _excluded_extensions, _allowed_formats
+    global _soulseek_login_poll_seconds, _soulseek_login_wait_seconds
 
     _host = host
     _api_path = api_path
@@ -80,6 +87,8 @@ def configure_search_context(
     _circuit_breaker_threshold = circuit_breaker_threshold
     _circuit_breaker_timeout = circuit_breaker_timeout
     _search_error_cooldown_seconds = search_error_cooldown_seconds
+    _soulseek_login_poll_seconds = soulseek_login_poll_seconds
+    _soulseek_login_wait_seconds = soulseek_login_wait_seconds
     _excluded_extensions = excluded_extensions
     _allowed_formats = allowed_formats
 
@@ -107,6 +116,30 @@ def _is_http_conflict(exc: BaseException) -> bool:
     return False
 
 
+def _exception_text(exc: BaseException) -> str:
+    parts = [str(exc)]
+    if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
+        try:
+            parts.append(exc.response.text or "")
+        except Exception:  # noqa: BLE001
+            pass
+    return " ".join(parts).lower()
+
+
+def _looks_like_soulseek_disconnect(exc: BaseException) -> bool:
+    """True when failure is VPN/Soulseek disconnect rather than a normal search miss."""
+    text = _exception_text(exc)
+    needles = (
+        "disconnected",
+        "not logged in",
+        "must be connected",
+        "vpn",
+        "awaiting vpn",
+        "not connected",
+    )
+    return any(n in text for n in needles)
+
+
 def _search_state_needs_cooldown(state: Optional[str]) -> bool:
     """True for terminal states that leave SLSKD briefly unwilling to start another search."""
     s = (state or "").lower()
@@ -124,6 +157,77 @@ async def _cooldown_after_bad_search(state: Optional[str]) -> None:
         _search_error_cooldown_seconds,
     )
     await asyncio.sleep(_search_error_cooldown_seconds)
+
+
+def _fetch_application_state_sync() -> Dict[str, Any]:
+    url = f"{_host.rstrip('/')}{_api_path}/application"
+    resp = requests.get(url, headers=_headers, timeout=min(15, _search_timeout))
+    resp.raise_for_status()
+    data = resp.json()
+    return data if isinstance(data, dict) else {}
+
+
+def soulseek_is_logged_in(app_state: Optional[Dict[str, Any]] = None) -> bool:
+    """True when SLSKD reports Soulseek connected+logged-in (and VPN ready when present)."""
+    state = app_state if app_state is not None else _fetch_application_state_sync()
+    server = state.get("server") if isinstance(state.get("server"), dict) else {}
+    vpn = state.get("vpn") if isinstance(state.get("vpn"), dict) else {}
+    logged_in = bool(server.get("isLoggedIn"))
+    connected = bool(server.get("isConnected"))
+    # vpn.isReady is preferred when the field exists; older payloads may omit vpn.
+    if "isReady" in vpn:
+        return logged_in and connected and bool(vpn.get("isReady"))
+    return logged_in and connected
+
+
+async def wait_for_soulseek_login(*, reason: str = "") -> bool:
+    """Poll /application until Soulseek is logged in, or until wait budget expires."""
+    deadline = time.time() + max(0.0, float(_soulseek_login_wait_seconds))
+    poll = max(0.5, float(_soulseek_login_poll_seconds))
+    logged_reason = f" ({reason})" if reason else ""
+    while True:
+        try:
+            app_state = await _run_in_thread(_fetch_application_state_sync)
+            if soulseek_is_logged_in(app_state):
+                logger.info("SLSKD Soulseek login ready%s", logged_reason)
+                return True
+            server = app_state.get("server") if isinstance(app_state.get("server"), dict) else {}
+            logger.warning(
+                "Waiting for SLSKD Soulseek login%s — server.state=%r isLoggedIn=%r",
+                logged_reason,
+                server.get("state"),
+                server.get("isLoggedIn"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Waiting for SLSKD Soulseek login%s — application probe failed: %s", logged_reason, exc)
+
+        if time.time() >= deadline:
+            logger.error(
+                "Timed out after %.0fs waiting for SLSKD Soulseek login%s",
+                _soulseek_login_wait_seconds,
+                logged_reason,
+            )
+            return False
+        remaining = deadline - time.time()
+        await asyncio.sleep(min(poll, max(0.5, remaining)))
+
+
+async def _await_circuit_breaker_if_open() -> None:
+    """Block until breaker cooldown ends, then reset — never skip-fail the queue."""
+    global _circuit_breaker_state
+    if not _circuit_breaker_state["circuit_open"]:
+        return
+    elapsed = time.time() - float(_circuit_breaker_state["circuit_open_time"] or 0)
+    remaining = float(_circuit_breaker_timeout) - elapsed
+    if remaining > 0:
+        logger.warning(
+            "Circuit breaker open; waiting %.1fs before retrying search (not skipping queue)",
+            remaining,
+        )
+        await asyncio.sleep(remaining)
+    logger.info("Circuit breaker cooldown finished; resetting")
+    _circuit_breaker_state["circuit_open"] = False
+    _circuit_breaker_state["consecutive_errors"] = 0
 
 
 async def _run_in_thread(func, *args, **kwargs):
@@ -212,22 +316,20 @@ async def search_slskd_async(pattern):
 
     Keeps SLSKD search history. After Errored/Cancelled/Failed searches (or HTTP 409),
     waits briefly before the next POST so SLSKD can accept another search.
+
+    On VPN/Soulseek disconnect: wait until /application reports logged-in, then retry
+    the same search (checkpoint continues the queue). Circuit breaker blocks and
+    retries after cooldown — it never skip-fails the rest of the playlist.
     """
     post_url = f"{_host.rstrip('/')}{_api_path}/searches"
     logger.info(f"⬢ POST {post_url} payload: {{'SearchText': '{pattern}'}}")
 
     global _circuit_breaker_state
-    if _circuit_breaker_state["circuit_open"]:
-        current_time = time.time()
-        if (
-            current_time - _circuit_breaker_state["circuit_open_time"]
-            < _circuit_breaker_timeout
-        ):
-            logger.warning("Circuit breaker open, skipping API call")
-            return []
-        logger.info("Circuit breaker timeout expired, resetting")
-        _circuit_breaker_state["circuit_open"] = False
-        _circuit_breaker_state["consecutive_errors"] = 0
+    await _await_circuit_breaker_if_open()
+
+    if not await wait_for_soulseek_login(reason="before search"):
+        logger.error("Cannot search %r — SLSKD Soulseek still not logged in", pattern)
+        return []
 
     retries = 0
     while retries <= _max_retries:
@@ -259,12 +361,37 @@ async def search_slskd_async(pattern):
             logger.warning(
                 f"Search operation error for '{pattern}': {e}. Retry {retries+1}/{_max_retries+1}"
             )
-            if _is_http_conflict(e) and _search_error_cooldown_seconds > 0:
-                logger.info(
-                    "Search POST conflict (409); waiting %.1fs before retry",
-                    _search_error_cooldown_seconds,
+
+            # VPN / Soulseek down: wait for login and retry same search — do not burn breaker.
+            logged_in = False
+            try:
+                logged_in = soulseek_is_logged_in()
+            except Exception:  # noqa: BLE001
+                logged_in = False
+            if _looks_like_soulseek_disconnect(e) or (
+                _is_http_conflict(e) and not logged_in
+            ):
+                logger.warning(
+                    "Search failed while SLSKD Soulseek is down; waiting for reconnect before retry"
                 )
-                await asyncio.sleep(_search_error_cooldown_seconds)
+                if await wait_for_soulseek_login(reason="after disconnect"):
+                    _circuit_breaker_state["consecutive_errors"] = 0
+                    continue
+                logger.error("Gave up waiting for Soulseek login for %r", pattern)
+                return []
+
+            if _is_http_conflict(e):
+                # Logged-in 409: real search concurrency conflict — stronger backoff.
+                backoff = max(
+                    _search_error_cooldown_seconds,
+                    _rate_limit_delay * (2 ** max(1, retries)),
+                )
+                logger.info(
+                    "Search POST conflict (409) while logged in; waiting %.1fs before retry",
+                    backoff,
+                )
+                await asyncio.sleep(backoff)
+
             retries += 1
             _circuit_breaker_state["consecutive_errors"] += 1
 
@@ -277,7 +404,10 @@ async def search_slskd_async(pattern):
                 )
                 _circuit_breaker_state["circuit_open"] = True
                 _circuit_breaker_state["circuit_open_time"] = time.time()
-                return []
+                await _await_circuit_breaker_if_open()
+                # After cooldown, retry this same search instead of abandoning the queue.
+                retries = 0
+                continue
 
             if retries > _max_retries:
                 logger.error(f"Max retries reached for '{pattern}'")

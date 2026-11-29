@@ -299,6 +299,13 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail="run not found")
         return rec.to_public(include_log_tail=True)
 
+    @app.post("/api/runs/{run_id}/cancel")
+    def cancel_run(run_id: str) -> Dict[str, Any]:
+        rec = runner.cancel_run(run_id)
+        if not rec:
+            raise HTTPException(status_code=404, detail="run not found")
+        return rec.to_public(include_log_tail=True)
+
     @app.get("/")
     def index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")

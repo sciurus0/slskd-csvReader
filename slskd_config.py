@@ -255,6 +255,10 @@ CIRCUIT_BREAKER_THRESHOLD = 5
 CIRCUIT_BREAKER_TIMEOUT = 300
 # Pause after a search ends Errored/Cancelled/Failed before the next POST (avoids SLSKD 409).
 SEARCH_ERROR_COOLDOWN_SECONDS = 1.0
+# How often to re-check /api/v0/application while waiting for Soulseek login after VPN flap.
+SOULSEEK_LOGIN_POLL_SECONDS = 5.0
+# Max time to wait for login before giving up on a single search attempt.
+SOULSEEK_LOGIN_WAIT_SECONDS = float(CIRCUIT_BREAKER_TIMEOUT)
 ALLOWED_FORMATS = [".mp3", ".m4a", ".flac"]
 POLL_INTERVAL = 2
 MAX_POLLS = 20

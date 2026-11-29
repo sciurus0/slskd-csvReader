@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -20,6 +21,9 @@ _LOCK = threading.Lock()
 _ACTIVE: Optional["RunRecord"] = None
 _HISTORY: List["RunRecord"] = []
 _HISTORY_MAX = 20
+_PROCESSES: Dict[str, subprocess.Popen] = {}
+_CANCEL_REQUESTED: set[str] = set()
+_CANCEL_WAIT_SECONDS = 8.0
 
 
 @dataclass
@@ -120,6 +124,7 @@ def start_run(action: str, command: List[str]) -> RunRecord:
             log_path=str(log_path),
         )
         _ACTIVE = rec
+        _CANCEL_REQUESTED.discard(run_id)
 
     thread = threading.Thread(
         target=_execute,
@@ -131,8 +136,122 @@ def start_run(action: str, command: List[str]) -> RunRecord:
     return rec
 
 
-def _execute(rec: RunRecord, command: List[str], log_path: Path) -> None:
+def _signal_process_tree(proc: subprocess.Popen, sig: signal.Signals) -> None:
+    if proc.poll() is not None or proc.pid is None:
+        return
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        try:
+            proc.send_signal(sig)
+        except ProcessLookupError:
+            return
+
+
+def _kill_process_tree(proc: Optional[subprocess.Popen]) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    _signal_process_tree(proc, signal.SIGTERM)
+    try:
+        proc.wait(timeout=_CANCEL_WAIT_SECONDS)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    _signal_process_tree(proc, signal.SIGKILL)
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _append_run_log(log_path: str, line: str) -> None:
+    if not log_path:
+        return
+    try:
+        with Path(log_path).open("a", encoding="utf-8") as logf:
+            logf.write(line)
+    except OSError:
+        pass
+
+
+def _finalize_record(rec: RunRecord, *, returncode: int, error: str = "") -> None:
+    """Mark finished and clear active lock. Caller must hold _LOCK when needed."""
     global _ACTIVE
+    rec.returncode = returncode
+    rec.finished_at = time.time()
+    cancelled = rec.id in _CANCEL_REQUESTED
+    if cancelled:
+        rec.status = "failed"
+        if not rec.error:
+            rec.error = error or "cancelled"
+        _CANCEL_REQUESTED.discard(rec.id)
+    else:
+        rec.status = "succeeded" if returncode == 0 else "failed"
+        if error and not rec.error:
+            rec.error = error
+    _PROCESSES.pop(rec.id, None)
+    if _ACTIVE is rec:
+        _HISTORY.insert(0, rec)
+        del _HISTORY[_HISTORY_MAX:]
+        _ACTIVE = None
+    try:
+        summary = runs_dir() / "last_run.json"
+        summary.write_text(
+            json.dumps(rec.to_public(include_log_tail=False), indent=2),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def cancel_run(run_id: str) -> Optional[RunRecord]:
+    """Terminate a running job's process group and mark the run failed.
+
+    Returns the updated record, or None if the run id is unknown.
+    """
+    with _LOCK:
+        rec: Optional[RunRecord] = None
+        if _ACTIVE and _ACTIVE.id == run_id:
+            rec = _ACTIVE
+        else:
+            for item in _HISTORY:
+                if item.id == run_id:
+                    rec = item
+                    break
+        if rec is None:
+            return None
+        if rec.status in ("succeeded", "failed"):
+            return rec
+        _CANCEL_REQUESTED.add(run_id)
+        proc = _PROCESSES.get(run_id)
+
+    _append_run_log(rec.log_path, "\nINFO: cancel requested — terminating process group\n")
+
+    if proc is not None:
+        _kill_process_tree(proc)
+        for _ in range(50):
+            with _LOCK:
+                current = None
+                if _ACTIVE and _ACTIVE.id == run_id:
+                    current = _ACTIVE
+                else:
+                    for item in _HISTORY:
+                        if item.id == run_id:
+                            current = item
+                            break
+                if current is not None and current.status in ("succeeded", "failed"):
+                    return current
+            time.sleep(0.1)
+
+    with _LOCK:
+        if rec.status == "running":
+            _finalize_record(rec, returncode=-15, error="cancelled")
+        return rec
+
+
+def _execute(rec: RunRecord, command: List[str], log_path: Path) -> None:
     env = os.environ.copy()
     env.setdefault("PYTHONUNBUFFERED", "1")
     ws = str(workspace_path())
@@ -152,33 +271,23 @@ def _execute(rec: RunRecord, command: List[str], log_path: Path) -> None:
                 stderr=subprocess.STDOUT,
                 env=env,
                 text=True,
+                start_new_session=True,
             )
+            with _LOCK:
+                _PROCESSES[rec.id] = proc
             rec.returncode = proc.wait()
     except Exception as exc:  # noqa: BLE001 — surface to UI
         rec.error = str(exc)
         rec.returncode = -1
-        try:
-            with log_path.open("a", encoding="utf-8") as logf:
-                logf.write(f"\n[webapp runner error] {exc}\n")
-        except OSError:
-            pass
-
-    rec.finished_at = time.time()
-    rec.status = "succeeded" if rec.returncode == 0 else "failed"
+        _append_run_log(str(log_path), f"\n[webapp runner error] {exc}\n")
 
     with _LOCK:
-        if _ACTIVE is rec:
-            _HISTORY.insert(0, rec)
-            del _HISTORY[_HISTORY_MAX:]
-            _ACTIVE = None
-        try:
-            summary = runs_dir() / "last_run.json"
-            summary.write_text(
-                json.dumps(rec.to_public(include_log_tail=False), indent=2),
-                encoding="utf-8",
-            )
-        except OSError:
-            pass
+        if rec.status in ("succeeded", "failed"):
+            # cancel_run already finalized
+            _PROCESSES.pop(rec.id, None)
+            _CANCEL_REQUESTED.discard(rec.id)
+            return
+        _finalize_record(rec, returncode=rec.returncode if rec.returncode is not None else -1)
 
 
 def _append_token_cache(cmd: List[str]) -> None:
