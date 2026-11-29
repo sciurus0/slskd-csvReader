@@ -341,7 +341,8 @@ html[data-theme="light"] .app-header h1 {
   .panel-banner,
   .panel-job-status,
   .panel-status,
-  .panel-ops,
+  .panel-queue,
+  .panel-advanced,
   .panel-history,
   .panel-log,
   .message {
@@ -379,9 +380,12 @@ html[data-theme="light"] .app-header h1 {
     grid-column: 2;
   }
 
-  .panel-ops {
+  .panel-queue {
     grid-column: 3;
-    grid-row: auto / span 2;
+  }
+
+  .panel-advanced {
+    grid-column: 1 / -1;
   }
 
   .message {
@@ -395,6 +399,38 @@ html[data-theme="light"] .app-header h1 {
   .panel-log {
     grid-column: 2 / -1;
   }
+}
+
+.panel-advanced {
+  border-style: dashed;
+}
+
+.panel-advanced > .advanced-summary {
+  cursor: pointer;
+  font-family: var(--font-display, var(--font-caption));
+  font-size: 1.05rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--phosphor);
+  list-style: none;
+}
+
+.panel-advanced > .advanced-summary::-webkit-details-marker {
+  display: none;
+}
+
+.panel-advanced > .advanced-summary::before {
+  content: "▸ ";
+  color: var(--brass);
+}
+
+.panel-advanced[open] > .advanced-summary::before {
+  content: "▾ ";
+}
+
+.panel-advanced > .advanced-summary + .panel-hint,
+.panel-advanced > fieldset {
+  margin-top: 0.75rem;
 }
 
 /* Job status (Maintenance desk style) */

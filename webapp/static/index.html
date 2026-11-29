@@ -46,7 +46,7 @@
         <p id="auth-detail" class="panel-hint"></p>
         <div class="row">
           <code id="reauth-command"></code>
-          <button type="button" id="copy-reauth" class="secondary small">Copy</button>
+          <button type="button" id="copy-reauth" class="secondary small" title="Copy the Mac re-auth command">Copy</button>
         </div>
         <p class="panel-hint">
           Loopback OAuth cannot run inside the NAS container. Re-auth on a Mac, then tokens are copied to appdata.
@@ -60,16 +60,16 @@
             <span class="spinner" hidden aria-hidden="true"></span>
             <span id="job-pill-text">idle</span>
           </span>
-          <button type="button" id="cancel-job" class="secondary small" hidden>Cancel job</button>
+          <button type="button" id="cancel-job" class="secondary small" hidden title="Stop the running job and unlock the desk">Cancel job</button>
         </div>
-        <p id="job-line" class="job-line muted">No run yet — start a pipeline or ops action.</p>
+        <p id="job-line" class="job-line muted">No run yet — start a pipeline or queue action.</p>
         <p id="busy-lock" class="busy-lock muted" hidden>Desk locked — cancel to start something else</p>
         <p id="job-id" class="job-id muted" hidden></p>
         <div id="confirm-bar" class="confirm-bar" hidden>
           <p id="confirm-text" class="confirm-text"></p>
           <div class="confirm-actions">
-            <button type="button" id="confirm-yes">Confirm</button>
-            <button type="button" id="confirm-no" class="secondary">Cancel</button>
+            <button type="button" id="confirm-yes" title="Start the confirmed live run">Confirm</button>
+            <button type="button" id="confirm-no" class="secondary" title="Do not start this run">Cancel</button>
           </div>
         </div>
       </section>
@@ -77,7 +77,7 @@
       <section id="status" class="panel panel-status">
         <div class="panel-head">
           <h2>Workspace</h2>
-          <button type="button" data-action="refresh" class="secondary small">Refresh</button>
+          <button type="button" data-action="refresh" class="secondary small" title="Reload workspace status and recent runs">Refresh</button>
         </div>
         <pre id="status-body" class="readout">Loading…</pre>
       </section>
@@ -85,8 +85,8 @@
       <section class="panel panel-playlists">
         <h2>Playlists</h2>
         <div class="tabs" role="tablist" aria-label="Playlist source">
-          <button type="button" class="tab active" data-tab="saved" role="tab" aria-selected="true" id="tab-btn-saved" aria-controls="tab-saved">Saved</button>
-          <button type="button" class="tab" data-tab="library" role="tab" aria-selected="false" id="tab-btn-library" aria-controls="tab-library">Library (Spotify)</button>
+          <button type="button" class="tab active" data-tab="saved" role="tab" aria-selected="true" id="tab-btn-saved" aria-controls="tab-saved" title="Saved playlists used by Run pipeline">Saved</button>
+          <button type="button" class="tab" data-tab="library" role="tab" aria-selected="false" id="tab-btn-library" aria-controls="tab-library" title="Fetch playlists from Spotify">Library (Spotify)</button>
         </div>
 
         <div id="tab-saved" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-saved">
@@ -95,8 +95,8 @@
             Toggles persist to <code>saved_playlists.json</code>.
           </p>
           <div class="playlist-toolbar">
-            <button type="button" data-playlist-action="select-all" class="secondary small">Select all</button>
-            <button type="button" data-playlist-action="select-none" class="secondary small">Select none</button>
+            <button type="button" data-playlist-action="select-all" class="secondary small" title="Enable all saved playlists">Select all</button>
+            <button type="button" data-playlist-action="select-none" class="secondary small" title="Disable all saved playlists">Select none</button>
           </div>
           <ul id="playlist-list" class="playlist-list" aria-live="polite">
             <li class="muted">Loading…</li>
@@ -108,10 +108,10 @@
             Refresh your Spotify library, multi-select, then save into saved playlists (upsert as enabled).
           </p>
           <div class="playlist-toolbar">
-            <button type="button" id="refresh-library" class="secondary small">Refresh from Spotify</button>
-            <button type="button" id="library-select-all" class="secondary small">Select all</button>
-            <button type="button" id="library-select-none" class="secondary small">Select none</button>
-            <button type="button" id="save-library-selection">Save selection to saved</button>
+            <button type="button" id="refresh-library" class="secondary small" title="Load playlist list from Spotify">Refresh from Spotify</button>
+            <button type="button" id="library-select-all" class="secondary small" title="Check all library playlists">Select all</button>
+            <button type="button" id="library-select-none" class="secondary small" title="Uncheck all library playlists">Select none</button>
+            <button type="button" id="save-library-selection" title="Write checked library playlists into saved_playlists.json">Save selection to saved</button>
           </div>
           <label class="check-row">
             <input type="checkbox" id="replace-enabled-set" />
@@ -137,15 +137,40 @@
           <label class="check-row"><input type="radio" name="selection" value="playlist_id" /> Playlist ID(s)
             <input type="text" id="playlist-ids" class="inline" placeholder="id or URL" autocomplete="off" />
           </label>
-          <label class="check-row"><input type="radio" name="selection" value="resume" /> Resume (--resume)</label>
-          <label class="check-row"><input type="radio" name="selection" value="slskd_only" /> SLSKD only (--slskd-only)</label>
         </fieldset>
 
         <fieldset class="options">
           <legend>Options</legend>
           <div class="option-grid">
             <label class="check-row"><input type="checkbox" id="opt-dry-run" /> Dry-run</label>
-            <label class="check-row"><input type="checkbox" id="opt-skip-slskd" /> Skip SLSKD (export + merge only)</label>
+            <label class="check-row" title="Export and merge only; do not search Soulseek"><input type="checkbox" id="opt-skip-slskd" /> Skip SLSKD (export + merge only)</label>
+          </div>
+        </fieldset>
+
+        <div class="actions">
+          <button type="button" id="btn-pipeline" title="Live: export → merge → search/enqueue via SLSKD">Run pipeline</button>
+          <button type="button" id="btn-pipeline-dry" class="secondary" title="Same pipeline steps without live queue mutations">Dry-run pipeline</button>
+        </div>
+      </section>
+
+      <section class="panel panel-queue">
+        <h2>Queue</h2>
+        <p class="panel-hint">
+          Search and enqueue from <code>to_queue.csv</code>. Use Resume to continue a checkpoint; Process queue starts from the top of the CSV.
+        </p>
+        <div class="actions">
+          <button type="button" id="btn-slskd-only" title="Search/enqueue from to_queue.csv starting at row 1 (ignores resume position)">Process queue</button>
+          <button type="button" id="btn-resume" class="secondary" title="Continue from checkpoint. If already at end of queue, does not search SLSKD.">Resume checkpoint</button>
+        </div>
+      </section>
+
+      <details class="panel panel-advanced">
+        <summary class="advanced-summary">Advanced</summary>
+        <p class="panel-hint">Rare recovery, hygiene, and tuning. Same API as before — tucked away so the primary desk stays simple.</p>
+
+        <fieldset class="options">
+          <legend>Pipeline extras</legend>
+          <div class="option-grid">
             <label class="check-row"><input type="checkbox" id="opt-force-full" /> Force full import</label>
             <label class="check-row"><input type="checkbox" id="opt-continue-export" /> Continue on export error</label>
             <label class="check-row"><input type="checkbox" id="opt-no-save-picks" /> No save picks</label>
@@ -158,28 +183,18 @@
           </div>
         </fieldset>
 
-        <div class="actions">
-          <button type="button" id="btn-pipeline">Run pipeline</button>
-          <button type="button" id="btn-pipeline-dry" class="secondary">Dry-run pipeline</button>
-        </div>
-      </section>
-
-      <section class="panel panel-ops">
-        <h2>Ops</h2>
         <fieldset class="options">
           <legend>Queue / recovery</legend>
           <div class="actions compact">
-            <button type="button" id="btn-reconcile">Reconcile downloads</button>
-            <button type="button" id="btn-trim">Trim queue</button>
-            <button type="button" id="btn-trim-dry" class="secondary">Trim dry-run</button>
-            <button type="button" id="btn-merge">Merge only</button>
-            <button type="button" id="btn-merge-dry" class="secondary">Merge dry-run</button>
-            <button type="button" id="btn-retry">Retry failed</button>
-            <button type="button" id="btn-gen-report" class="secondary">Gen report</button>
-            <button type="button" id="btn-cleanup-validate" class="secondary">Cleanup validate CSV</button>
-            <button type="button" id="btn-cleanup-ephemeral" class="secondary">Cleanup ephemeral</button>
-            <button type="button" id="btn-slskd-only">SLSKD process queue</button>
-            <button type="button" id="btn-resume">Resume checkpoint</button>
+            <button type="button" id="btn-reconcile" title="Match completed SLSKD downloads back into ledger/queue state">Reconcile downloads</button>
+            <button type="button" id="btn-trim" title="Rewrite to_queue.csv; drop finished/stale rows vs ledger">Trim queue</button>
+            <button type="button" id="btn-trim-dry" class="secondary" title="Preview trim without writing">Trim dry-run</button>
+            <button type="button" id="btn-merge" title="Merge Spotify export into to_queue.csv only (no search)">Merge only</button>
+            <button type="button" id="btn-merge-dry" class="secondary" title="Preview merge without writing">Merge dry-run</button>
+            <button type="button" id="btn-retry" title="Re-search tracks that failed previously (live Soulseek)">Retry failed</button>
+            <button type="button" id="btn-gen-report" class="secondary" title="Write a results report from checkpoint; no new searches">Gen report</button>
+            <button type="button" id="btn-cleanup-validate" class="secondary" title="Validate CSV/workspace hygiene without deleting">Cleanup validate CSV</button>
+            <button type="button" id="btn-cleanup-ephemeral" class="secondary" title="Delete ephemeral pending CSV artifacts">Cleanup ephemeral</button>
           </div>
           <div class="option-grid">
             <label class="check-row"><input type="checkbox" id="trim-no-backup" /> Trim: no backup</label>
@@ -191,7 +206,7 @@
         </fieldset>
 
         <fieldset class="options">
-          <legend>SLSKD tuning (process queue / retry / resume via /api/runs/slskd)</legend>
+          <legend>SLSKD tuning (Process queue / Retry / Resume)</legend>
           <div class="option-grid">
             <label class="field-row">Batch size <input type="number" id="tune-batch" min="1" placeholder="default" /></label>
             <label class="field-row">Delay (s) <input type="number" id="tune-delay" step="0.1" min="0" placeholder="default" /></label>
@@ -204,7 +219,7 @@
             <label class="check-row"><input type="checkbox" id="tune-no-trim" /> No trim queue</label>
           </div>
         </fieldset>
-      </section>
+      </details>
 
       <p id="message" class="message" role="status" aria-live="polite" hidden></p>
 

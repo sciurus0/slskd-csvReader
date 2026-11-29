@@ -9,7 +9,10 @@ Python tooling that pipelines CSV / Spotify playlist tracks into an [slskd](http
 
 - Active development tree: this directory (`DEV`). Production copy: sibling `PROD/`.
 - Does **not** contain the slskd daemon; it expects an HTTP API (local default `http://localhost:5030`).
-- Operator console: `webapp/` (FastAPI + static desk). Brand as **Playlist Downloader**; cassette-futurism amber CRT (D002) with viewport-aware shell (D001). Running jobs lock other actions; use **Cancel job** (`POST /api/runs/{id}/cancel`) to unlock. Searches wait for SLSKD Soulseek login after VPN flaps instead of skip-failing the queue.
+- Operator console: `webapp/` (FastAPI + static desk). Brand as **Playlist Downloader**; cassette-futurism amber CRT (D002) with viewport-aware shell (D001).
+- **Primary desk:** playlists, Run/Dry-run pipeline, Process queue, Resume checkpoint, Cancel job. Running jobs lock other actions; **Cancel job** (`POST /api/runs/{id}/cancel`) unlocks.
+- **Advanced** (collapsed on the desk): merge/trim/reconcile/retry/cleanup/report + SLSKD tuning and extra pipeline flags — same `/api/runs/*` routes, not CLI-only.
+- Searches wait for SLSKD Soulseek login after VPN flaps instead of skip-failing the queue. Resume at checkpoint end logs “nothing left to search” (no Soulseek traffic).
 
 ## Local setup
 
