@@ -258,6 +258,11 @@
     updatePipelineButtons();
   }
 
+  const PIPELINE_TITLES = {
+    "btn-pipeline": "Live: export → merge → search/enqueue via SLSKD",
+    "btn-pipeline-dry": "Same pipeline steps without live queue mutations",
+  };
+
   function updatePipelineButtons() {
     const anyEnabled = playlists.some((pl) => pl.enabled);
     const sel = selectionMode();
@@ -272,7 +277,7 @@
       } else if (block && needsSaved) {
         btn.title = "Enable at least one saved playlist";
       } else {
-        btn.title = "";
+        btn.title = PIPELINE_TITLES[id] || btn.getAttribute("title") || "";
       }
     });
   }
@@ -396,8 +401,21 @@
       "[" + data.status + "] " + data.action + " " + data.id +
       (data.returncode != null ? " exit=" + data.returncode : "") +
       "\n\n";
-    logBody.textContent = header + (data.log_tail || "(empty log)");
-    renderJobStatus(data);
+    const tail = data.log_tail || "(empty log)";
+    logBody.textContent = header + tail;
+    const emptyResume = /Checkpoint complete \(\d+\/\d+\).*nothing left to search/i.test(tail);
+    if (emptyResume && data.status && data.status !== "running") {
+      renderJobStatus({
+        ...data,
+        action: (data.action || "resume") + " · nothing left to search",
+      });
+      showMessage(
+        "Checkpoint already complete — no SLSKD searches. Use Process queue for a fresh pass, or clear checkpoint.",
+        "ok"
+      );
+    } else {
+      renderJobStatus(data);
+    }
     renderHistory(recentRuns, focusRunId);
 
     const isActive = data.status === "running" || data.status === "starting" || data.status === "queued";
@@ -753,7 +771,7 @@
     start("/api/runs/cleanup", { ephemeral: true }, { confirmLabel: "Cleanup ephemeral CSVs" });
   });
   document.getElementById("btn-slskd-only").addEventListener("click", () => {
-    start("/api/runs/slskd", tuningBody({}), { confirmLabel: "SLSKD process queue" });
+    start("/api/runs/slskd", tuningBody({}), { confirmLabel: "Process queue" });
   });
   document.getElementById("btn-resume").addEventListener("click", () => {
     start("/api/runs/slskd", tuningBody({ resume: true }), { confirmLabel: "Resume from checkpoint" });

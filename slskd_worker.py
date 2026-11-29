@@ -595,6 +595,13 @@ async def process_csv(csv_file, start_row=0, retry_failed=False):
 
         rows_to_process = all_rows[start_row:]
         logger.info(f"Starting CSV processing: {total_rows} rows total, beginning at row {start_row}")
+        if start_row >= total_rows or not rows_to_process:
+            logger.warning(
+                "Checkpoint complete (%s/%s) — nothing left to search; "
+                "use Process queue after reset/new tracks, or clear checkpoint.",
+                start_row,
+                total_rows,
+            )
 
     try:
         await process_batch(client, rows_to_process, start_row, total_rows)
