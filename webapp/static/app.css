@@ -403,6 +403,27 @@ html[data-theme="light"] .app-header h1 {
   /* Not sticky: a sticky pane sits above scrolled controls and steals clicks. */
 }
 
+.confirm-bar {
+  margin-top: 0.75rem;
+  padding: 0.7rem 0.75rem;
+  background: var(--warning-bg);
+  border: 1px solid var(--brass);
+  border-radius: var(--radius-sm);
+}
+
+.confirm-text {
+  margin: 0 0 0.55rem;
+  color: var(--warning-fg);
+  font-size: 0.85rem;
+  line-height: 1.4;
+}
+
+.confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
 .job-meta-row {
   display: flex;
   flex-wrap: wrap;

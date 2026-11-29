@@ -19,6 +19,10 @@
   const jobLine = document.getElementById("job-line");
   const jobIdEl = document.getElementById("job-id");
   const runHistory = document.getElementById("run-history");
+  const confirmBar = document.getElementById("confirm-bar");
+  const confirmText = document.getElementById("confirm-text");
+  const confirmYes = document.getElementById("confirm-yes");
+  const confirmNo = document.getElementById("confirm-no");
   const THEME_KEY = "playlist-downloader-theme";
   const THEMES = ["dark", "light", "system"];
   const runButtons = () => document.querySelectorAll(
@@ -32,6 +36,7 @@
   let focusRunId = null;
   let focusWasRunning = false;
   let recentRuns = [];
+  let confirmResolver = null;
 
   function applyTheme(theme) {
     const next = THEMES.includes(theme) ? theme : "dark";
@@ -181,8 +186,50 @@
     return el ? el.value : "saved";
   }
 
+  function hideConfirm() {
+    if (confirmBar) confirmBar.hidden = true;
+    if (confirmResolver) {
+      const resolve = confirmResolver;
+      confirmResolver = null;
+      resolve(false);
+    }
+  }
+
   function confirmLive(label) {
-    return window.confirm("Run “" + label + "”? This may change queue/ledger/checkpoint state.");
+    // In-desk confirm — window.confirm is often blocked or easy to miss,
+    // which made Run pipeline look like a dead click.
+    return new Promise((resolve) => {
+      hideConfirm();
+      confirmResolver = resolve;
+      if (confirmText) {
+        confirmText.textContent =
+          "Run “" + label + "”? This may change queue/ledger/checkpoint state.";
+      }
+      if (confirmBar) {
+        confirmBar.hidden = false;
+        confirmBar.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }
+      if (confirmYes) confirmYes.focus();
+      showMessage("Confirm the run in Job status (or Cancel).", null);
+    });
+  }
+
+  if (confirmYes) {
+    confirmYes.addEventListener("click", () => {
+      const resolve = confirmResolver;
+      confirmResolver = null;
+      if (confirmBar) confirmBar.hidden = true;
+      if (resolve) resolve(true);
+    });
+  }
+  if (confirmNo) {
+    confirmNo.addEventListener("click", () => {
+      const resolve = confirmResolver;
+      confirmResolver = null;
+      if (confirmBar) confirmBar.hidden = true;
+      if (resolve) resolve(false);
+      showMessage("Cancelled — no run started.", null);
+    });
   }
 
   function setBusy(isBusy) {
@@ -438,7 +485,10 @@
   }
 
   async function start(path, body, { confirmLabel } = {}) {
-    if (confirmLabel && !confirmLive(confirmLabel)) return;
+    if (confirmLabel) {
+      const ok = await confirmLive(confirmLabel);
+      if (!ok) return;
+    }
     showMessage("Starting…");
     setBusy(true);
     focusWasRunning = true;
