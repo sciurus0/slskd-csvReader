@@ -19,7 +19,7 @@ Companion FastAPI **operator control panel** (port **8766**) for Spotify library
 
 ## Spotify tokens (Mac re-auth)
 
-OAuth redirect is **loopback-only** (`http://127.0.0.1:8765/callback`). The NAS container cannot complete browser login. When the UI shows a token banner, run this **on a Mac**:
+OAuth redirect is **loopback-only** (`http://127.0.0.1:8765/callback`). The NAS container cannot complete browser login. Access tokens last about an hour and the desk refreshes them, including after Spotify says the access token expired. A refresh token from the Spotify dashboard lasts about **6 months** from the last login and is not extended by those refreshes. When the UI shows a re-auth banner (`refresh token expired or was revoked`), run this **on a Mac**:
 
 ```bash
 export NAS_HOST=harveymcp-root   # SSH Host alias, or root@192.168.0.196

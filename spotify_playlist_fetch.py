@@ -38,7 +38,10 @@ Throttle cooldown cache (JSON, automatic):
         Delete this file only if you intentionally want to ignore the cached cooldown window.
 
 First run opens a browser (or prints the authorize URL if --no-browser). After that,
-scheduled/unattended runs use the cached refresh token until it is revoked.
+scheduled/unattended runs refresh the access token (about 1 hour) on their own,
+including after Spotify returns 401. Dashboard refresh tokens last about 6 months
+from the last login and are not extended by a refresh; when one is rejected the
+operator must log in again.
 
 Scopes: playlist-read-private, playlist-read-collaborative
 
@@ -137,7 +140,9 @@ MAX_RETRY_AFTER_SECONDS = 300
 
 def _die(msg: str, code: int = 1) -> None:
     print(msg, file=sys.stderr)
-    raise SystemExit(code)
+    exc = SystemExit(code)
+    exc.msg = msg  # type: ignore[attr-defined]
+    raise exc
 
 
 def _debug_enabled() -> bool:
@@ -179,8 +184,12 @@ def _spotify_get_json(
     request_idx: int,
     throttle_cache_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """GET JSON with lean stall protection and clear throttle aborts."""
+    """GET JSON with lean stall protection and clear throttle aborts.
+
+    One 401 refreshes the cached access token and retries that request once.
+    """
     rate_limit_retries = 0
+    unauthorized_retried = False
     while True:
         _check_deadline(start_ts, context)
         _debug_log(f"{context} request {request_idx}: GET {url} params={params}")
@@ -189,6 +198,21 @@ def _spotify_get_json(
         except requests.RequestException as exc:
             _die(f"{context} request failed: {exc}")
         _debug_log(f"{context} response {request_idx}: HTTP {r.status_code}")
+
+        if r.status_code == 401:
+            if not unauthorized_retried:
+                unauthorized_retried = True
+                new_token = _refresh_after_unauthorized(_bearer_from_session(session))
+                if new_token:
+                    session.headers["Authorization"] = f"Bearer {new_token}"
+                    continue
+            _die(
+                f"{context} request failed (401): Spotify reports the access token "
+                "expired, and refreshing it did not yield a new one. Refresh tokens "
+                "from the Spotify dashboard last about 6 months from the last login; "
+                "after that, re-auth on the Mac. "
+                f"{_redact_sensitive_text(r.text, max_len=400)}"
+            )
 
         if r.status_code == 429:
             rate_limit_retries += 1
@@ -450,10 +474,154 @@ def _enforce_throttle_cooldown(path: Path) -> None:
     )
 
 
-def _token_expired(expires_at: Optional[float], skew_seconds: float = 60.0) -> bool:
-    if expires_at is None:
+# One Spotify app per process. Set whenever a token cache is consulted so a later
+# 401 can refresh without threading credentials through every playlist call.
+_active_refresh: Optional[Tuple[str, Optional[str], Path]] = None
+_refresh_lock = threading.Lock()
+# invalid_grant is terminal until the user logs in again. Avoid hammering the
+# token endpoint on every desk refresh while the banner is showing.
+_refresh_block_until: Dict[str, Tuple[float, str]] = {}
+_REFRESH_GRANT_COOLDOWN_SECONDS = 120.0
+
+
+def _reset_token_refresh_state() -> None:
+    """Clear in-process refresh bookkeeping. Tests use this."""
+    global _active_refresh
+    _active_refresh = None
+    _refresh_block_until.clear()
+
+
+def _remember_refresh_target(
+    client_id: str,
+    client_secret: Optional[str],
+    token_path: Path,
+) -> None:
+    global _active_refresh
+    _active_refresh = (client_id, client_secret, token_path)
+
+
+def _refresh_block_key(path: Path, refresh_token: str) -> str:
+    digest = hashlib.sha256(refresh_token.encode("utf-8")).hexdigest()[:16]
+    return f"{path}:{digest}"
+
+
+def _coerce_expires_at(expires_at: Any) -> Optional[float]:
+    """Return a Unix-seconds expiry, or None when the cache value is unusable."""
+    if expires_at is None or expires_at == "" or isinstance(expires_at, bool):
+        return None
+    try:
+        n = float(expires_at)
+    except (TypeError, ValueError):
+        return None
+    # Guard a millisecond timestamp so a still-dead access token is not treated as fresh.
+    if n > 10_000_000_000:
+        n = n / 1000.0
+    return n
+
+
+def _token_expired(expires_at: Any, skew_seconds: float = 60.0) -> bool:
+    epoch = _coerce_expires_at(expires_at)
+    if epoch is None:
         return True
-    return time.time() >= expires_at - skew_seconds
+    return time.time() >= epoch - skew_seconds
+
+
+def _oauth_error_code(response: requests.Response) -> str:
+    try:
+        data = response.json()
+    except (json.JSONDecodeError, ValueError):
+        return ""
+    if isinstance(data, dict):
+        err = data.get("error")
+        if isinstance(err, str):
+            return err
+    return ""
+
+
+def _token_endpoint_attempts(
+    client_id: str,
+    client_secret: Optional[str],
+    *,
+    prefer: Optional[str] = None,
+) -> List[Tuple[str, Dict[str, str], Dict[str, str]]]:
+    """Auth styles for the Spotify token endpoint.
+
+    A client secret uses HTTP Basic first, which is what Spotify's current
+    Authorization Code refresh requires. ``invalid_client`` falls back to the
+    older form-body secret so an existing cache still refreshes. With no secret,
+    the PKCE style sends ``client_id`` in the body and no Authorization header.
+    """
+    if client_secret:
+        raw = f"{client_id}:{client_secret}".encode("utf-8")
+        basic = base64.b64encode(raw).decode("ascii")
+        attempts = [
+            ("basic", {}, {"Authorization": f"Basic {basic}"}),
+            (
+                "body",
+                {"client_id": client_id, "client_secret": client_secret},
+                {},
+            ),
+        ]
+    else:
+        attempts = [("pkce", {"client_id": client_id}, {})]
+    if prefer:
+        attempts.sort(key=lambda item: 0 if item[0] == prefer else 1)
+    return attempts
+
+
+def _post_token(
+    form: Dict[str, str],
+    client_id: str,
+    client_secret: Optional[str],
+    *,
+    prefer: Optional[str] = None,
+) -> Tuple[requests.Response, str]:
+    """POST the token endpoint. Returns ``(response, auth style that was sent)``."""
+    attempts = _token_endpoint_attempts(client_id, client_secret, prefer=prefer)
+    last: Optional[requests.Response] = None
+    last_style = attempts[-1][0]
+    for style, extra, headers in attempts:
+        body = {**form, **extra}
+        _debug_log(f"Token endpoint POST ({style})")
+        last = requests.post(ACCOUNTS_TOKEN_URL, data=body, headers=headers, timeout=60)
+        last_style = style
+        _debug_log(f"Token endpoint response: HTTP {last.status_code} ({style})")
+        if last.status_code == 200 or _oauth_error_code(last) != "invalid_client":
+            return last, style
+    assert last is not None
+    return last, last_style
+
+
+def _refresh_failure_detail(status: int, body_error: str) -> Tuple[str, bool]:
+    """Return ``(operator detail, terminal)``.
+
+    Terminal failures (dead refresh token) are cached briefly so the desk does
+    not call Spotify again on every page load. Transient failures are not.
+    """
+    if body_error == "invalid_grant":
+        return (
+            "Spotify refresh token expired or was revoked "
+            "(dashboard apps: about 6 months from the last login). "
+            "Mac re-auth required",
+            True,
+        )
+    if body_error == "invalid_client":
+        return (
+            "Spotify rejected the app credentials (invalid_client). "
+            "Check SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET; "
+            "stored tokens were kept",
+            False,
+        )
+    if status == 429 or status >= 500:
+        return (
+            f"Spotify token refresh unavailable (HTTP {status}). "
+            "Try again shortly; stored tokens were kept",
+            False,
+        )
+    return (
+        f"refresh_token rejected (HTTP {status}); Mac re-auth required",
+        False,
+    )
 
 
 def _exchange_code_for_tokens(
@@ -487,26 +655,55 @@ def _refresh_access_token(
     refresh_token: str,
     client_id: str,
     client_secret: Optional[str],
-) -> Optional[Dict[str, Any]]:
-    data = {
+    *,
+    prefer: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Any]], str, str]:
+    """Return ``(payload or None, detail, auth style)``.
+
+    Does not print. Callers decide whether a failure should open a browser.
+    ``invalid_grant`` means the refresh token itself is dead; other failures
+    leave the cache untouched.
+    """
+    form = {
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
-        "client_id": client_id,
     }
-    if client_secret:
-        data["client_secret"] = client_secret
-    _debug_log("Token refresh: POST /api/token (refresh_token)")
-    r = requests.post(ACCOUNTS_TOKEN_URL, data=data, timeout=60)
-    _debug_log(f"Token refresh response: HTTP {r.status_code}")
-    if r.status_code != 200:
-        print(
-            f"Refresh failed ({r.status_code}): "
-            f"{_redact_sensitive_text(r.text, max_len=400)}\n"
-            "Will open interactive login.",
-            file=sys.stderr,
+    try:
+        response, style = _post_token(
+            form, client_id, client_secret, prefer=prefer
         )
-        return None
-    return r.json()
+    except requests.RequestException as exc:
+        _debug_log(f"Token refresh network error: {exc}")
+        return (
+            None,
+            "Spotify token refresh unavailable (network error). "
+            "Try again shortly; stored tokens were kept",
+            prefer or "",
+        )
+    if response.status_code != 200:
+        detail, _terminal = _refresh_failure_detail(
+            response.status_code, _oauth_error_code(response)
+        )
+        _debug_log(
+            f"Token refresh failed ({response.status_code}): "
+            f"{_redact_sensitive_text(response.text, max_len=200)}"
+        )
+        return None, detail, style
+    try:
+        payload = response.json()
+    except json.JSONDecodeError:
+        return (
+            None,
+            "Spotify token refresh returned non-JSON. Try again shortly; stored tokens were kept",
+            style,
+        )
+    if not isinstance(payload, dict) or not payload.get("access_token"):
+        return (
+            None,
+            "Spotify token refresh returned no access_token. Try again shortly; stored tokens were kept",
+            style,
+        )
+    return payload, "ok (refreshed)", style
 
 
 def interactive_authorize(
@@ -577,23 +774,81 @@ def interactive_authorize(
     return code
 
 
+def _bearer_from_session(session: requests.Session) -> str:
+    raw = str(session.headers.get("Authorization") or "")
+    if raw.lower().startswith("bearer "):
+        return raw.split(" ", 1)[1].strip()
+    return ""
+
+
+def _refresh_after_unauthorized(rejected_access_token: str = "") -> Optional[str]:
+    """Force a refresh after Spotify rejected the access token on an API call.
+
+    If another caller already wrote a newer access token, use that instead of
+    rotating the refresh token again.
+    """
+    target = _active_refresh
+    if target is None:
+        return None
+    client_id, client_secret, token_path = target
+    cache = _load_token_cache(token_path)
+    cached = str(cache.get("access_token") or "") if cache else ""
+    if (
+        cached
+        and cached != rejected_access_token
+        and not _token_expired(cache.get("expires_at") if cache else None)
+    ):
+        return cached
+    token, _detail = try_access_token_noninteractive(
+        client_id,
+        client_secret,
+        token_path,
+        force_refresh=True,
+    )
+    return token
+
+
 def try_access_token_noninteractive(
     client_id: str,
     client_secret: Optional[str],
     token_path: Path,
+    *,
+    force_refresh: bool = False,
 ) -> Tuple[Optional[str], str]:
     """Return ``(access_token, detail)`` using only cache/refresh — never interactive OAuth.
 
     Used by the web UI / NAS where loopback OAuth cannot complete.
+    ``force_refresh`` skips a locally unexpired access token. Spotify can reject
+    one before ``expires_at`` (clock skew, or revocation); API 401s use this.
     """
+    _remember_refresh_target(client_id, client_secret, token_path)
+    with _refresh_lock:
+        return _try_access_token_locked(
+            client_id,
+            client_secret,
+            token_path,
+            force_refresh=force_refresh,
+        )
+
+
+def _try_access_token_locked(
+    client_id: str,
+    client_secret: Optional[str],
+    token_path: Path,
+    *,
+    force_refresh: bool,
+) -> Tuple[Optional[str], str]:
     cache = _load_token_cache(token_path)
     if not cache:
         if not token_path.is_file():
             return None, f"token cache missing: {token_path}"
         return None, f"token cache unreadable or has no refresh_token: {token_path}"
 
-    now = time.time()
-    if cache.get("access_token") and not _token_expired(cache.get("expires_at")):
+    if (
+        not force_refresh
+        and cache.get("access_token")
+        and not _token_expired(cache.get("expires_at"))
+    ):
         return str(cache["access_token"]), "ok (cached access token)"
 
     refresh = cache.get("refresh_token")
@@ -603,19 +858,45 @@ def try_access_token_noninteractive(
     if not client_id:
         return None, "SPOTIFY_CLIENT_ID not configured"
 
-    refreshed = _refresh_access_token(str(refresh), client_id, client_secret)
+    block_key = _refresh_block_key(token_path, str(refresh))
+    blocked = _refresh_block_until.get(block_key)
+    if blocked is not None:
+        until, detail = blocked
+        if time.time() < until:
+            return None, detail
+        _refresh_block_until.pop(block_key, None)
+
+    prefer = cache.get("token_auth")
+    prefer_style = prefer if isinstance(prefer, str) and prefer else None
+    refreshed, detail, style = _refresh_access_token(
+        str(refresh),
+        client_id,
+        client_secret,
+        prefer=prefer_style,
+    )
     if not refreshed:
-        return None, "refresh_token rejected; Mac re-auth required"
+        if "expired or was revoked" in detail:
+            _refresh_block_until[block_key] = (
+                time.time() + _REFRESH_GRANT_COOLDOWN_SECONDS,
+                detail,
+            )
+        return None, detail
 
     new_refresh = refreshed.get("refresh_token") or refresh
-    expires_in = float(refreshed.get("expires_in", 3600))
+    try:
+        expires_in = float(refreshed.get("expires_in", 3600))
+    except (TypeError, ValueError):
+        expires_in = 3600.0
     updated = {
         "access_token": refreshed["access_token"],
         "refresh_token": new_refresh,
-        "expires_at": now + expires_in,
+        "expires_at": time.time() + expires_in,
         "token_type": refreshed.get("token_type", "Bearer"),
     }
+    if style:
+        updated["token_auth"] = style
     _save_token_cache(token_path, updated)
+    _refresh_block_until.pop(block_key, None)
     return str(refreshed["access_token"]), "ok (refreshed)"
 
 
@@ -627,9 +908,11 @@ def ensure_user_access_token(
     no_browser: bool,
 ) -> str:
     """Return a valid access token, running OAuth or refresh as needed."""
-    token, _detail = try_access_token_noninteractive(client_id, client_secret, token_path)
+    token, detail = try_access_token_noninteractive(client_id, client_secret, token_path)
     if token:
         return token
+    if token_path.is_file():
+        print(f"{detail}\nOpening interactive login.", file=sys.stderr)
 
     code_verifier, code_challenge = _pkce_verifier_and_challenge()
     state = secrets.token_urlsafe(16)
