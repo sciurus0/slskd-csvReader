@@ -70,6 +70,11 @@
     message.className = "message" + (kind ? " " + kind : "");
   }
 
+  function showRefreshResult(text, kind) {
+    showMessage(text, kind);
+    if (text) message.scrollIntoView({ block: "nearest" });
+  }
+
   function formatWhen(ts) {
     if (ts == null || !Number.isFinite(Number(ts))) return "";
     try {
@@ -331,7 +336,13 @@
     authDetail.textContent = token.detail || "Spotify tokens unavailable";
     const showReauth = action === "reauth";
     if (reauthRow) reauthRow.hidden = !showReauth;
-    if (reauthHint) reauthHint.textContent = REAUTH_HINTS[action] || REAUTH_HINTS.reauth;
+    if (reauthHint) {
+      if (token.browser_login && action === "reauth") {
+        reauthHint.textContent = "Refresh token tries the saved login first. If Spotify still rejects it, a browser window opens on this computer so you can sign in.";
+      } else {
+        reauthHint.textContent = REAUTH_HINTS[action] || REAUTH_HINTS.reauth;
+      }
+    }
     reauthCommand.textContent = token.reauth_command || "NAS_HOST=nas bash scripts/nas-spotify-reauth.sh";
   }
 
@@ -727,6 +738,36 @@
     await refreshStatusQuiet();
     document.querySelector('.tab[data-tab="saved"]').click();
   });
+
+  document.querySelectorAll(".refresh-spotify-token").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      refreshSpotifyToken();
+    });
+  });
+
+  async function refreshSpotifyToken() {
+    const buttons = document.querySelectorAll(".refresh-spotify-token");
+    buttons.forEach((b) => { b.disabled = true; });
+    showRefreshResult("Refreshing the Spotify token. If a browser opens on this computer, sign in there.");
+    try {
+      const res = await fetch("/api/spotify/token-refresh", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showRefreshResult(data.detail || ("HTTP " + res.status), "error");
+        return;
+      }
+      if (data.ok) {
+        showRefreshResult(data.login_launched ? "Signed in. Spotify token is ready." : "Spotify token is ready.", "ok");
+      } else {
+        showRefreshResult(data.detail || "Spotify token was not refreshed", "error");
+      }
+      await refreshStatusQuiet();
+    } catch (err) {
+      showRefreshResult(String(err), "error");
+    } finally {
+      buttons.forEach((b) => { b.disabled = false; });
+    }
+  }
 
   document.getElementById("copy-reauth").addEventListener("click", async () => {
     const text = reauthCommand.textContent || "";

@@ -34,6 +34,9 @@
             <span class="led-label" id="led-spotify-label">SPOTIFY —</span>
           </span>
         </div>
+        <button type="button" class="secondary small refresh-spotify-token" title="Refresh the Spotify access token. If the saved login is dead and this computer can open a browser, Spotify sign-in starts here.">
+          Refresh token
+        </button>
         <button type="button" id="theme-toggle" class="secondary small" aria-pressed="false" title="Cycle theme">
           Theme: dark
         </button>
@@ -44,6 +47,11 @@
       <section id="auth-banner" class="panel panel-banner" hidden>
         <h2>Spotify tokens</h2>
         <p id="auth-detail" class="panel-hint"></p>
+        <p>
+          <button type="button" class="secondary small refresh-spotify-token" title="Refresh the Spotify access token. If the saved login is dead and this computer can open a browser, Spotify sign-in starts here.">
+            Refresh token
+          </button>
+        </p>
         <div class="row" id="reauth-row">
           <code id="reauth-command"></code>
           <button type="button" id="copy-reauth" class="secondary small" title="Copy the Mac re-auth command">Copy</button>

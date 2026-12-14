@@ -146,6 +146,12 @@ def create_app() -> FastAPI:
         reset_local_config_cache()
         return spotify_ops.token_status()
 
+    @app.post("/api/spotify/token-refresh")
+    def spotify_token_refresh() -> Dict[str, Any]:
+        """Refresh the access token. On a computer with a browser, open Spotify login if needed."""
+        reset_local_config_cache()
+        return spotify_ops.refresh_spotify_token()
+
     @app.get("/api/spotify/library")
     def spotify_library(
         max_playlists: Optional[int] = Query(default=None, ge=1, le=500),
