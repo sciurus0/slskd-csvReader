@@ -1,6 +1,7 @@
 """In-process Spotify helpers for the web UI.
 
-Silent refresh always. Interactive login only when this process can open a browser.
+Silent refresh always. Sign-in opens in the browser on the computer that
+clicked the button. Spotify's reply stays on that computer's 127.0.0.1.
 """
 
 from __future__ import annotations
@@ -8,20 +9,26 @@ from __future__ import annotations
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from slskd_config import load_api_txt
 from spotify_playlist_fetch import (
     DEFAULT_REDIRECT_URI,
-    ensure_user_access_token,
+    client_authorize_url,
     fetch_user_playlists,
+    save_initial_token_payload,
     try_access_token_noninteractive,
+    _exchange_code_for_tokens,
 )
 from webapp import runner
 
 REAUTH_COMMAND = "NAS_HOST=nas bash scripts/nas-spotify-reauth.sh"
-_login_lock = threading.Lock()
+_pending_lock = threading.Lock()
+_PENDING_SECONDS = 600.0
+# state -> (expires_at, verifier, redirect, client_id, client_secret)
+_pending_logins: Dict[str, Tuple[float, str, str, str, Optional[str]]] = {}
 
 
 def token_cache_path() -> Path:
@@ -115,40 +122,60 @@ def token_status(*, force_refresh: bool = False, skip_block: bool = False) -> Di
     }
 
 
+def _remember_login(state: str, verifier: str, redirect: str) -> None:
+    client_id, client_secret, _redirect = spotify_credentials()
+    now = time.time()
+    with _pending_lock:
+        expired = [key for key, item in _pending_logins.items() if item[0] < now]
+        for key in expired:
+            _pending_logins.pop(key, None)
+        _pending_logins[state] = (
+            now + _PENDING_SECONDS,
+            verifier,
+            redirect,
+            client_id,
+            client_secret,
+        )
+
+
 def refresh_spotify_token() -> Dict[str, Any]:
-    """Force a refresh. On a computer with a browser, start Spotify login if it fails."""
+    """Force a refresh. If the saved login is dead, return a URL the client browser opens."""
     status = token_status(force_refresh=True, skip_block=True)
     status["login_launched"] = False
-    if status["ok"] or not status.get("browser_login") or status.get("action") != "reauth":
+    status["authorize_url"] = None
+    status["login_on_client"] = False
+    if status["ok"] or status.get("action") != "reauth":
         return status
-    if not _login_lock.acquire(blocking=False):
-        status["detail"] = "Spotify login is already open on this computer."
-        return status
+    client_id, _client_secret, redirect = spotify_credentials()
+    url, state, verifier, redirect_used = client_authorize_url(client_id, redirect)
+    _remember_login(state, verifier, redirect_used)
+    status["authorize_url"] = url
+    status["login_on_client"] = True
+    return status
+
+
+def finish_client_login(code: str, state: str) -> Dict[str, Any]:
+    """Exchange a code caught on the client computer and store the new tokens."""
+    with _pending_lock:
+        item = _pending_logins.pop(state, None)
+    if not item or item[0] < time.time():
+        return {
+            "ok": False,
+            "missing": True,
+            "detail": "Spotify sign-in expired. Click Refresh token again.",
+        }
+    _expires, verifier, redirect, client_id, client_secret = item
     try:
-        status["login_launched"] = True
-        client_id, client_secret, redirect = spotify_credentials()
-        try:
-            ensure_user_access_token(
-                client_id,
-                client_secret,
-                redirect,
-                token_cache_path(),
-                False,
-                require_browser=True,
-            )
-        except SystemExit as exc:
-            detail = getattr(exc, "msg", None) or "Spotify login did not finish"
-            failed = token_status()
-            failed["ok"] = False
-            failed["login_launched"] = True
-            failed["detail"] = str(detail)
-            failed["action"] = token_action(str(detail), ok=False)
-            return failed
-        done = token_status()
-        done["login_launched"] = True
-        return done
-    finally:
-        _login_lock.release()
+        payload = _exchange_code_for_tokens(
+            code, redirect, client_id, client_secret, verifier
+        )
+        save_initial_token_payload(token_cache_path(), payload)
+    except SystemExit as exc:
+        detail = getattr(exc, "msg", None) or "Spotify sign-in failed"
+        return {"ok": False, "missing": False, "detail": str(detail)}
+    done = token_status()
+    done["login_on_client"] = True
+    return done
 
 
 def fetch_library(*, max_playlists: Optional[int] = None) -> List[Dict[str, Any]]:

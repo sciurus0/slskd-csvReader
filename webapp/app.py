@@ -26,6 +26,11 @@ from webapp import spotify_ops
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
+class SpotifyLoginFinish(BaseModel):
+    code: str
+    state: str
+
+
 class RunRequest(BaseModel):
     dry_run: bool = Field(default=False, description="Pass --dry-run where supported")
     no_backup: bool = False
@@ -148,9 +153,18 @@ def create_app() -> FastAPI:
 
     @app.post("/api/spotify/token-refresh")
     def spotify_token_refresh() -> Dict[str, Any]:
-        """Refresh the access token. On a computer with a browser, open Spotify login if needed."""
+        """Refresh the access token. If sign-in is required, return a URL for this browser."""
         reset_local_config_cache()
         return spotify_ops.refresh_spotify_token()
+
+    @app.post("/api/spotify/login-finish")
+    def spotify_login_finish(body: SpotifyLoginFinish) -> Dict[str, Any]:
+        """Store tokens from a sign-in that finished on the computer using the desk."""
+        reset_local_config_cache()
+        result = spotify_ops.finish_client_login(body.code, body.state)
+        if result.get("missing"):
+            raise HTTPException(status_code=404, detail=str(result.get("detail") or "unknown sign-in"))
+        return result
 
     @app.get("/api/spotify/library")
     def spotify_library(

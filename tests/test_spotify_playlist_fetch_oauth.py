@@ -465,9 +465,12 @@ class TestDeskRefreshButton(unittest.TestCase):
                     with mock.patch.dict(os.environ, {"DISPLAY": ":0"}):
                         self.assertFalse(spotify_ops.browser_login_available())
 
-    def test_container_does_not_open_login(self) -> None:
+    def test_reauth_returns_a_url_for_this_browser(self) -> None:
+        from urllib.parse import parse_qs, urlparse
+
         from webapp import spotify_ops
 
+        spotify_ops._pending_logins.clear()
         status = {
             "ok": False,
             "action": "reauth",
@@ -476,46 +479,63 @@ class TestDeskRefreshButton(unittest.TestCase):
         }
         with (
             mock.patch.object(spotify_ops, "token_status", return_value=dict(status)),
-            mock.patch.object(spotify_ops, "ensure_user_access_token") as ensure,
-        ):
-            result = spotify_ops.refresh_spotify_token()
-        ensure.assert_not_called()
-        self.assertFalse(result["login_launched"])
-
-    def test_mac_opens_login_when_refresh_is_rejected(self) -> None:
-        from pathlib import Path
-        from webapp import spotify_ops
-
-        failed = {
-            "ok": False,
-            "action": "reauth",
-            "detail": "Spotify refresh token expired or was revoked",
-            "browser_login": True,
-        }
-        ready = {
-            "ok": True,
-            "action": "ok",
-            "detail": "ok (cached access token)",
-            "browser_login": True,
-        }
-        with (
-            mock.patch.object(spotify_ops, "token_status", side_effect=[failed, ready]),
             mock.patch.object(
                 spotify_ops,
                 "spotify_credentials",
-                return_value=("client", "secret", "http://127.0.0.1:8765/callback"),
+                return_value=("client", "secret", "http://192.168.0.196:8766/callback"),
             ),
-            mock.patch.object(
-                spotify_ops, "token_cache_path", return_value=Path("/tmp/tokens.json")
-            ),
-            mock.patch.object(
-                spotify_ops, "ensure_user_access_token", return_value="at"
-            ) as ensure,
         ):
             result = spotify_ops.refresh_spotify_token()
-        ensure.assert_called_once()
-        self.assertTrue(result["login_launched"])
+        self.assertTrue(result["login_on_client"])
+        self.assertFalse(result["login_launched"])
+        parsed = urlparse(result["authorize_url"])
+        self.assertEqual(parsed.netloc, "accounts.spotify.com")
+        query = parse_qs(parsed.query)
+        self.assertEqual(query["redirect_uri"], ["http://127.0.0.1:8765/callback"])
+        self.assertNotIn("client_secret", result["authorize_url"])
+        self.assertEqual(query["client_id"], ["client"])
+
+    def test_finish_unknown_state(self) -> None:
+        from webapp import spotify_ops
+
+        spotify_ops._pending_logins.clear()
+        result = spotify_ops.finish_client_login("code", "missing")
+        self.assertTrue(result["missing"])
+        self.assertFalse(result["ok"])
+
+    def test_finish_saves_tokens(self) -> None:
+        from webapp import spotify_ops
+
+        spotify_ops._pending_logins.clear()
+        spotify_ops._pending_logins["state"] = (
+            spotify_ops.time.time() + 60,
+            "verifier",
+            "http://127.0.0.1:8765/callback",
+            "client",
+            "secret",
+        )
+        payload = {
+            "access_token": "at",
+            "refresh_token": "rt",
+            "expires_in": 3600,
+            "token_type": "Bearer",
+        }
+        with (
+            mock.patch.object(
+                spotify_ops, "_exchange_code_for_tokens", return_value=payload
+            ) as exchange,
+            mock.patch.object(spotify_ops, "save_initial_token_payload") as save,
+            mock.patch.object(
+                spotify_ops,
+                "token_status",
+                return_value={"ok": True, "action": "ok", "detail": "ok"},
+            ),
+        ):
+            result = spotify_ops.finish_client_login("code", "state")
+        exchange.assert_called_once()
+        save.assert_called_once()
         self.assertTrue(result["ok"])
+        self.assertNotIn("state", spotify_ops._pending_logins)
 
     def test_ready_token_does_not_open_login(self) -> None:
         from webapp import spotify_ops
@@ -526,13 +546,10 @@ class TestDeskRefreshButton(unittest.TestCase):
             "detail": "ok (refreshed)",
             "browser_login": True,
         }
-        with (
-            mock.patch.object(spotify_ops, "token_status", return_value=dict(ready)),
-            mock.patch.object(spotify_ops, "ensure_user_access_token") as ensure,
-        ):
+        with mock.patch.object(spotify_ops, "token_status", return_value=dict(ready)):
             result = spotify_ops.refresh_spotify_token()
-        ensure.assert_not_called()
-        self.assertFalse(result["login_launched"])
+        self.assertIsNone(result["authorize_url"])
+        self.assertFalse(result["login_on_client"])
 
 
 if __name__ == "__main__":

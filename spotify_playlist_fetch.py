@@ -967,6 +967,49 @@ def ensure_user_access_token(
     return token_payload["access_token"]
 
 
+def client_authorize_url(client_id: str, redirect_uri: str) -> tuple:
+    """Build a Spotify login URL for the computer viewing the desk.
+
+    Spotify sends the reply to 127.0.0.1 on that computer, not to the desk
+    server. Returns ``(url, state, code_verifier, redirect_uri)``.
+    """
+    host = (urlparse(redirect_uri).hostname or "").lower()
+    if host not in ("127.0.0.1", "::1"):
+        redirect_uri = DEFAULT_REDIRECT_URI
+    verifier, challenge = _pkce_verifier_and_challenge()
+    state = secrets.token_urlsafe(24)
+    params = {
+        "client_id": client_id,
+        "response_type": "code",
+        "redirect_uri": redirect_uri,
+        "scope": SCOPES,
+        "state": state,
+        "code_challenge_method": "S256",
+        "code_challenge": challenge,
+    }
+    return f"{ACCOUNTS_AUTHORIZE_URL}?{urlencode(params)}", state, verifier, redirect_uri
+
+
+def save_initial_token_payload(token_path: Path, payload: Dict[str, Any]) -> None:
+    """Store the first token pair from a finished sign-in."""
+    refresh = payload.get("refresh_token")
+    if not refresh or not payload.get("access_token"):
+        _die("Spotify did not return a refresh_token; check app settings and scopes.")
+    try:
+        expires_in = float(payload.get("expires_in", 3600))
+    except (TypeError, ValueError):
+        expires_in = 3600.0
+    _save_token_cache(
+        token_path,
+        {
+            "access_token": payload["access_token"],
+            "refresh_token": refresh,
+            "expires_at": time.time() + expires_in,
+            "token_type": payload.get("token_type", "Bearer"),
+        },
+    )
+
+
 def _export_int_field(value: Any) -> str:
     if value is None or value == "":
         return ""
