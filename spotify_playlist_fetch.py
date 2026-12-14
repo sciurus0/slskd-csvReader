@@ -712,6 +712,8 @@ def interactive_authorize(
     expected_state: str,
     no_browser: bool,
     timeout_seconds: float = 180.0,
+    *,
+    require_browser: bool = False,
 ) -> str:
     """Listen first, then open browser — avoids losing the OAuth redirect race."""
     host, port = _redirect_host_port(redirect_uri)
@@ -750,7 +752,16 @@ def interactive_authorize(
         print("Open this URL in a browser and sign in:\n", file=sys.stderr)
         print(auth_url, file=sys.stderr)
     else:
-        webbrowser.open(auth_url)
+        try:
+            opened = webbrowser.open(auth_url)
+        except webbrowser.Error:
+            opened = False
+        if require_browser and not opened:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+            _die("This computer could not open a browser for Spotify login.")
         print("Waiting for browser redirect after login...", file=sys.stderr)
 
     if not done.wait(timeout=timeout_seconds):
@@ -814,6 +825,7 @@ def try_access_token_noninteractive(
     token_path: Path,
     *,
     force_refresh: bool = False,
+    skip_block: bool = False,
 ) -> Tuple[Optional[str], str]:
     """Return ``(access_token, detail)`` using only cache/refresh — never interactive OAuth.
 
@@ -828,6 +840,7 @@ def try_access_token_noninteractive(
             client_secret,
             token_path,
             force_refresh=force_refresh,
+            skip_block=skip_block,
         )
 
 
@@ -837,6 +850,7 @@ def _try_access_token_locked(
     token_path: Path,
     *,
     force_refresh: bool,
+    skip_block: bool = False,
 ) -> Tuple[Optional[str], str]:
     cache = _load_token_cache(token_path)
     if not cache:
@@ -859,7 +873,7 @@ def _try_access_token_locked(
         return None, "SPOTIFY_CLIENT_ID not configured"
 
     block_key = _refresh_block_key(token_path, str(refresh))
-    blocked = _refresh_block_until.get(block_key)
+    blocked = None if skip_block else _refresh_block_until.get(block_key)
     if blocked is not None:
         until, detail = blocked
         if time.time() < until:
@@ -906,6 +920,8 @@ def ensure_user_access_token(
     redirect_uri: str,
     token_path: Path,
     no_browser: bool,
+    *,
+    require_browser: bool = False,
 ) -> str:
     """Return a valid access token, running OAuth or refresh as needed."""
     token, detail = try_access_token_noninteractive(client_id, client_secret, token_path)
@@ -926,7 +942,13 @@ def ensure_user_access_token(
         "code_challenge": code_challenge,
     }
     auth_url = f"{ACCOUNTS_AUTHORIZE_URL}?{urlencode(params)}"
-    code = interactive_authorize(redirect_uri, auth_url, state, no_browser)
+    code = interactive_authorize(
+        redirect_uri,
+        auth_url,
+        state,
+        no_browser,
+        require_browser=require_browser,
+    )
     token_payload = _exchange_code_for_tokens(
         code, redirect_uri, client_id, client_secret, code_verifier
     )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -360,6 +361,34 @@ class TestNoninteractiveRefresh(unittest.TestCase):
             self.assertEqual(session.get.call_count, 2)
             self.assertEqual(post.call_count, 1)
 
+    def test_skip_block_calls_spotify_again(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tokens.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "access_token": "old",
+                        "refresh_token": "refresh-me",
+                        "expires_at": 1,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            denied = _json_response({"error": "invalid_grant"}, status=400)
+            with mock.patch.object(spf.requests, "post", return_value=denied) as post:
+                spf.try_access_token_noninteractive("client", "secret", path)
+                spf.try_access_token_noninteractive(
+                    "client", "secret", path, force_refresh=True
+                )
+                spf.try_access_token_noninteractive(
+                    "client",
+                    "secret",
+                    path,
+                    force_refresh=True,
+                    skip_block=True,
+                )
+            self.assertEqual(post.call_count, 2)
+
 
 class TestTokenStatusAction(unittest.TestCase):
     def test_maps_desk_action(self) -> None:
@@ -399,6 +428,111 @@ class TestTokenStatusAction(unittest.TestCase):
             ),
             "config",
         )
+
+
+class TestDeskRefreshButton(unittest.TestCase):
+    def test_browser_login_flag(self) -> None:
+        from webapp import spotify_ops
+
+        with mock.patch.dict(os.environ, {"SPOTIFY_BROWSER_LOGIN": "0"}):
+            self.assertFalse(spotify_ops.browser_login_available())
+        with mock.patch.dict(os.environ, {"SPOTIFY_BROWSER_LOGIN": "1"}):
+            self.assertTrue(spotify_ops.browser_login_available())
+
+    def test_browser_login_follows_the_host(self) -> None:
+        from webapp import spotify_ops
+
+        quiet = {
+            "SPOTIFY_BROWSER_LOGIN": "",
+            "DISPLAY": "",
+            "WAYLAND_DISPLAY": "",
+        }
+        with mock.patch.dict(os.environ, quiet, clear=False):
+            with mock.patch.object(spotify_ops.Path, "is_file", return_value=False):
+                with mock.patch.object(spotify_ops.sys, "platform", "win32"):
+                    with mock.patch.object(spotify_ops.os, "name", "nt"):
+                        self.assertTrue(spotify_ops.browser_login_available())
+                with mock.patch.object(spotify_ops.sys, "platform", "darwin"):
+                    with mock.patch.object(spotify_ops.os, "name", "posix"):
+                        self.assertTrue(spotify_ops.browser_login_available())
+                with mock.patch.object(spotify_ops.sys, "platform", "linux"):
+                    with mock.patch.object(spotify_ops.os, "name", "posix"):
+                        self.assertFalse(spotify_ops.browser_login_available())
+                        with mock.patch.dict(os.environ, {"DISPLAY": ":0"}):
+                            self.assertTrue(spotify_ops.browser_login_available())
+            with mock.patch.object(spotify_ops.Path, "is_file", return_value=True):
+                with mock.patch.object(spotify_ops.sys, "platform", "linux"):
+                    with mock.patch.dict(os.environ, {"DISPLAY": ":0"}):
+                        self.assertFalse(spotify_ops.browser_login_available())
+
+    def test_container_does_not_open_login(self) -> None:
+        from webapp import spotify_ops
+
+        status = {
+            "ok": False,
+            "action": "reauth",
+            "detail": "token cache missing",
+            "browser_login": False,
+        }
+        with (
+            mock.patch.object(spotify_ops, "token_status", return_value=dict(status)),
+            mock.patch.object(spotify_ops, "ensure_user_access_token") as ensure,
+        ):
+            result = spotify_ops.refresh_spotify_token()
+        ensure.assert_not_called()
+        self.assertFalse(result["login_launched"])
+
+    def test_mac_opens_login_when_refresh_is_rejected(self) -> None:
+        from pathlib import Path
+        from webapp import spotify_ops
+
+        failed = {
+            "ok": False,
+            "action": "reauth",
+            "detail": "Spotify refresh token expired or was revoked",
+            "browser_login": True,
+        }
+        ready = {
+            "ok": True,
+            "action": "ok",
+            "detail": "ok (cached access token)",
+            "browser_login": True,
+        }
+        with (
+            mock.patch.object(spotify_ops, "token_status", side_effect=[failed, ready]),
+            mock.patch.object(
+                spotify_ops,
+                "spotify_credentials",
+                return_value=("client", "secret", "http://127.0.0.1:8765/callback"),
+            ),
+            mock.patch.object(
+                spotify_ops, "token_cache_path", return_value=Path("/tmp/tokens.json")
+            ),
+            mock.patch.object(
+                spotify_ops, "ensure_user_access_token", return_value="at"
+            ) as ensure,
+        ):
+            result = spotify_ops.refresh_spotify_token()
+        ensure.assert_called_once()
+        self.assertTrue(result["login_launched"])
+        self.assertTrue(result["ok"])
+
+    def test_ready_token_does_not_open_login(self) -> None:
+        from webapp import spotify_ops
+
+        ready = {
+            "ok": True,
+            "action": "ok",
+            "detail": "ok (refreshed)",
+            "browser_login": True,
+        }
+        with (
+            mock.patch.object(spotify_ops, "token_status", return_value=dict(ready)),
+            mock.patch.object(spotify_ops, "ensure_user_access_token") as ensure,
+        ):
+            result = spotify_ops.refresh_spotify_token()
+        ensure.assert_not_called()
+        self.assertFalse(result["login_launched"])
 
 
 if __name__ == "__main__":
