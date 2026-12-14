@@ -8,6 +8,8 @@
   const authBanner = document.getElementById("auth-banner");
   const authDetail = document.getElementById("auth-detail");
   const reauthCommand = document.getElementById("reauth-command");
+  const reauthRow = document.getElementById("reauth-row");
+  const reauthHint = document.getElementById("reauth-hint");
   const ledRun = document.getElementById("led-run");
   const ledRunLabel = document.getElementById("led-run-label");
   const ledSpotify = document.getElementById("led-spotify");
@@ -313,17 +315,23 @@
     });
   }
 
+  const REAUTH_HINTS = {
+    reauth: "Access tokens refresh on their own. This banner means the refresh token is missing, expired, or revoked (about 6 months from the last Mac login). Re-auth on a Mac — the NAS cannot open the login page.",
+    config: "Spotify rejected the app credentials. Check the client id and secret in config.ini or the environment. Stored tokens were left in place.",
+    retry: "Spotify did not answer the token refresh. Wait a moment and use Refresh. Stored tokens were left in place."
+  };
+
   function renderAuth(token) {
-    if (!token) {
+    if (!token || token.ok) {
       authBanner.hidden = true;
       return;
     }
-    if (token.ok) {
-      authBanner.hidden = true;
-      return;
-    }
+    const action = token.action || "reauth";
     authBanner.hidden = false;
     authDetail.textContent = token.detail || "Spotify tokens unavailable";
+    const showReauth = action === "reauth";
+    if (reauthRow) reauthRow.hidden = !showReauth;
+    if (reauthHint) reauthHint.textContent = REAUTH_HINTS[action] || REAUTH_HINTS.reauth;
     reauthCommand.textContent = token.reauth_command || "NAS_HOST=nas bash scripts/nas-spotify-reauth.sh";
   }
 
@@ -338,7 +346,15 @@
       "ledger:     " + (data.ledger_rows == null ? "(missing)" : data.ledger_rows + " rows"),
       "saved:      " + (saved.enabled || 0) + "/" + (saved.count || 0) + " enabled",
       "checkpoint: " + (ckpt.exists ? "yes (" + ckpt.size + " B)" : "none"),
-      "spotify:    " + (token.ok ? "ok" : "NEEDS REAUTH") + " — " + (token.detail || ""),
+      "spotify:    " + (
+        token.ok
+          ? "ok"
+          : token.action === "config"
+            ? "CHECK CONFIG"
+            : token.action === "retry"
+              ? "RETRY"
+              : "NEEDS REAUTH"
+      ) + " — " + (token.detail || ""),
     ];
     if (saved.names && saved.names.length) {
       lines.push("playlists:  " + saved.names.join(", "));
@@ -353,7 +369,13 @@
     if (token.ok) {
       setLed(ledSpotify, ledSpotifyLabel, "ok", "SPOTIFY OK");
     } else if (token && Object.keys(token).length) {
-      setLed(ledSpotify, ledSpotifyLabel, "error", "SPOTIFY REAUTH");
+      const action = token.action || "reauth";
+      const ledLabel = action === "config"
+        ? "SPOTIFY CONFIG"
+        : action === "retry"
+          ? "SPOTIFY WAIT"
+          : "SPOTIFY REAUTH";
+      setLed(ledSpotify, ledSpotifyLabel, "error", ledLabel);
     } else {
       setLed(ledSpotify, ledSpotifyLabel, "unknown", "SPOTIFY —");
     }

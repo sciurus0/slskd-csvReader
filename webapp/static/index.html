@@ -44,12 +44,12 @@
       <section id="auth-banner" class="panel panel-banner" hidden>
         <h2>Spotify tokens</h2>
         <p id="auth-detail" class="panel-hint"></p>
-        <div class="row">
+        <div class="row" id="reauth-row">
           <code id="reauth-command"></code>
           <button type="button" id="copy-reauth" class="secondary small" title="Copy the Mac re-auth command">Copy</button>
         </div>
-        <p class="panel-hint">
-          Loopback OAuth cannot run inside the NAS container. Re-auth on a Mac, then tokens are copied to appdata.
+        <p class="panel-hint" id="reauth-hint">
+          Access tokens refresh on their own. This banner means the refresh token is missing, expired, or revoked (about 6 months from the last Mac login). Re-auth on a Mac — the NAS cannot open the login page.
         </p>
       </section>
 

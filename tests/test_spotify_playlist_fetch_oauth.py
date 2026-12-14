@@ -116,5 +116,290 @@ class TestSaveJsonCache(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"b": 2})
 
 
+def _json_response(payload: dict, status: int = 200) -> mock.Mock:
+    response = mock.Mock()
+    response.status_code = status
+    response.text = json.dumps(payload)
+    response.json.return_value = payload
+    response.headers = {}
+    return response
+
+
+class TestNoninteractiveRefresh(unittest.TestCase):
+    def setUp(self) -> None:
+        spf._reset_token_refresh_state()
+
+    def tearDown(self) -> None:
+        spf._reset_token_refresh_state()
+
+    def test_fresh_cache_does_not_call_spotify(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tokens.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "access_token": "still-good",
+                        "refresh_token": "refresh-me",
+                        "expires_at": 10_000_000_000.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.object(spf.requests, "post") as post:
+                token, detail = spf.try_access_token_noninteractive(
+                    "client", "secret", path
+                )
+            self.assertEqual(token, "still-good")
+            self.assertEqual(detail, "ok (cached access token)")
+            post.assert_not_called()
+
+    def test_millisecond_expiry_is_not_treated_as_far_future(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tokens.json"
+            # 1_700_000_000_000 ms == year 2023, so the access token is dead.
+            path.write_text(
+                json.dumps(
+                    {
+                        "access_token": "old",
+                        "refresh_token": "refresh-me",
+                        "expires_at": 1_700_000_000_000,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            payload = {
+                "access_token": "new-access",
+                "refresh_token": "new-refresh",
+                "expires_in": 3600,
+                "token_type": "Bearer",
+            }
+            with mock.patch.object(
+                spf.requests, "post", return_value=_json_response(payload)
+            ) as post:
+                token, detail = spf.try_access_token_noninteractive(
+                    "client", "secret", path
+                )
+            self.assertEqual(token, "new-access")
+            self.assertEqual(detail, "ok (refreshed)")
+            headers = post.call_args.kwargs["headers"]
+            self.assertTrue(headers["Authorization"].startswith("Basic "))
+            self.assertNotIn("client_secret", post.call_args.kwargs["data"])
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["refresh_token"], "new-refresh")
+            self.assertEqual(saved["token_auth"], "basic")
+
+    def test_invalid_client_falls_back_to_form_secret(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tokens.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "access_token": "old",
+                        "refresh_token": "refresh-me",
+                        "expires_at": 1,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ok = {
+                "access_token": "new-access",
+                "expires_in": 3600,
+                "token_type": "Bearer",
+            }
+            with mock.patch.object(
+                spf.requests,
+                "post",
+                side_effect=[
+                    _json_response({"error": "invalid_client"}, status=400),
+                    _json_response(ok),
+                ],
+            ) as post:
+                token, detail = spf.try_access_token_noninteractive(
+                    "client", "secret", path
+                )
+            self.assertEqual(token, "new-access")
+            self.assertEqual(detail, "ok (refreshed)")
+            self.assertEqual(post.call_count, 2)
+            self.assertEqual(
+                post.call_args_list[1].kwargs["data"]["client_secret"], "secret"
+            )
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["refresh_token"], "refresh-me")
+            self.assertEqual(saved["token_auth"], "body")
+
+    def test_invalid_grant_keeps_cache_and_does_not_retry_immediately(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tokens.json"
+            original = {
+                "access_token": "old",
+                "refresh_token": "refresh-me",
+                "expires_at": 1,
+            }
+            path.write_text(json.dumps(original), encoding="utf-8")
+            with mock.patch.object(
+                spf.requests,
+                "post",
+                return_value=_json_response({"error": "invalid_grant"}, status=400),
+            ) as post:
+                token, detail = spf.try_access_token_noninteractive(
+                    "client", "secret", path
+                )
+                again, again_detail = spf.try_access_token_noninteractive(
+                    "client", "secret", path, force_refresh=True
+                )
+            self.assertIsNone(token)
+            self.assertIsNone(again)
+            self.assertIn("6 months", detail)
+            self.assertEqual(again_detail, detail)
+            self.assertIn("Mac re-auth required", detail)
+            self.assertEqual(post.call_count, 1)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), original)
+
+    def test_pkce_without_secret_sends_client_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tokens.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "access_token": "old",
+                        "refresh_token": "refresh-me",
+                        "expires_at": 1,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            payload = {"access_token": "new-access", "expires_in": 3600}
+            with mock.patch.object(
+                spf.requests, "post", return_value=_json_response(payload)
+            ) as post:
+                token, _detail = spf.try_access_token_noninteractive(
+                    "client", None, path
+                )
+            self.assertEqual(token, "new-access")
+            self.assertNotIn("Authorization", post.call_args.kwargs["headers"])
+            self.assertEqual(post.call_args.kwargs["data"]["client_id"], "client")
+            self.assertNotIn("client_secret", post.call_args.kwargs["data"])
+
+    def test_api_401_refreshes_once_and_retries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tokens.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "access_token": "expired-access",
+                        "refresh_token": "refresh-me",
+                        "expires_at": 10_000_000_000.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            spf.try_access_token_noninteractive("client", "secret", path)
+            payload = {"access_token": "new-access", "expires_in": 3600}
+            session = mock.Mock()
+            session.headers = {"Authorization": "Bearer expired-access"}
+            expired = _json_response(
+                {"error": {"status": 401, "message": "The access token expired"}},
+                status=401,
+            )
+            ok = _json_response({"items": []})
+            session.get.side_effect = [expired, ok]
+            with mock.patch.object(
+                spf.requests, "post", return_value=_json_response(payload)
+            ) as post:
+                body = spf._spotify_get_json(
+                    session,
+                    url="https://api.spotify.com/v1/me/playlists",
+                    params={"limit": 1},
+                    start_ts=spf.time.time(),
+                    context="Playlist listing",
+                    request_idx=1,
+                )
+            self.assertEqual(body, {"items": []})
+            self.assertEqual(post.call_count, 1)
+            self.assertEqual(session.get.call_count, 2)
+            self.assertEqual(session.headers["Authorization"], "Bearer new-access")
+
+    def test_second_401_does_not_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tokens.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "access_token": "expired-access",
+                        "refresh_token": "refresh-me",
+                        "expires_at": 10_000_000_000.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            spf.try_access_token_noninteractive("client", "secret", path)
+            session = mock.Mock()
+            session.headers = {"Authorization": "Bearer expired-access"}
+            expired = _json_response(
+                {"error": {"status": 401, "message": "The access token expired"}},
+                status=401,
+            )
+            session.get.side_effect = [expired, expired]
+            with mock.patch.object(
+                spf.requests,
+                "post",
+                return_value=_json_response(
+                    {"access_token": "still-rejected", "expires_in": 3600}
+                ),
+            ) as post:
+                with self.assertRaises(SystemExit) as raised:
+                    spf._spotify_get_json(
+                        session,
+                        url="https://api.spotify.com/v1/me/playlists",
+                        params=None,
+                        start_ts=spf.time.time(),
+                        context="Playlist listing",
+                        request_idx=1,
+                    )
+            self.assertIn("access token", str(getattr(raised.exception, "msg", "")))
+            self.assertEqual(session.get.call_count, 2)
+            self.assertEqual(post.call_count, 1)
+
+
+class TestTokenStatusAction(unittest.TestCase):
+    def test_maps_desk_action(self) -> None:
+        from webapp import spotify_ops
+
+        self.assertEqual(
+            spotify_ops.token_action("ok (cached access token)", ok=True), "ok"
+        )
+        self.assertEqual(
+            spotify_ops.token_action(
+                "Spotify refresh token expired or was revoked (about 6 months). "
+                "Mac re-auth required",
+                ok=False,
+            ),
+            "reauth",
+        )
+        self.assertEqual(
+            spotify_ops.token_action(
+                "Spotify rejected the app credentials (invalid_client). "
+                "stored tokens were kept",
+                ok=False,
+            ),
+            "config",
+        )
+        self.assertEqual(
+            spotify_ops.token_action(
+                "Spotify token refresh unavailable (network error). "
+                "Try again shortly; stored tokens were kept",
+                ok=False,
+            ),
+            "retry",
+        )
+        self.assertEqual(
+            spotify_ops.token_action(
+                "SPOTIFY_CLIENT_ID not configured (env or config.ini / api.txt)",
+                ok=False,
+            ),
+            "config",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

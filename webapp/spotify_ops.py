@@ -42,24 +42,40 @@ def spotify_credentials() -> Tuple[str, Optional[str], str]:
     return client_id, client_secret, redirect
 
 
+def token_action(detail: str, *, ok: bool) -> str:
+    """What the desk should offer: ok, config, retry, or reauth."""
+    if ok:
+        return "ok"
+    lowered = (detail or "").lower()
+    if "invalid_client" in lowered or "not configured" in lowered:
+        return "config"
+    if "try again shortly" in lowered or "unavailable" in lowered:
+        return "retry"
+    return "reauth"
+
+
 def token_status() -> Dict[str, Any]:
     path = token_cache_path()
     client_id, client_secret, _redirect = spotify_credentials()
     exists = path.is_file()
     if not client_id:
+        detail = "SPOTIFY_CLIENT_ID not configured (env or config.ini / api.txt)"
         return {
             "ok": False,
             "path": str(path),
             "exists": exists,
-            "detail": "SPOTIFY_CLIENT_ID not configured (env or config.ini / api.txt)",
+            "detail": detail,
+            "action": token_action(detail, ok=False),
             "reauth_command": REAUTH_COMMAND,
         }
     token, detail = try_access_token_noninteractive(client_id, client_secret, path)
+    ok = bool(token)
     return {
-        "ok": bool(token),
+        "ok": ok,
         "path": str(path),
         "exists": exists,
         "detail": detail,
+        "action": token_action(detail, ok=ok),
         "reauth_command": REAUTH_COMMAND,
     }
 
@@ -70,17 +86,27 @@ def fetch_library(*, max_playlists: Optional[int] = None) -> List[Dict[str, Any]
     client_id, client_secret, _redirect = spotify_credentials()
     if not client_id:
         raise RuntimeError(
-            "SPOTIFY_CLIENT_ID not configured. "
-            f"After fixing credentials on Mac: {REAUTH_COMMAND}"
+            "SPOTIFY_CLIENT_ID not configured (env or config.ini / api.txt)."
         )
     token, detail = try_access_token_noninteractive(client_id, client_secret, path)
     if not token:
-        raise RuntimeError(f"{detail}. Re-auth on Mac: {REAUTH_COMMAND}")
-    playlists = fetch_user_playlists(
-        token,
-        max_playlists=max_playlists,
-        resolve_track_counts=False,
-    )
+        action = token_action(detail, ok=False)
+        if action == "retry":
+            hint = "Wait a moment and try Refresh from Spotify again."
+        elif action == "config":
+            hint = "Fix the Spotify app credentials, then refresh this page."
+        else:
+            hint = f"Re-auth on Mac: {REAUTH_COMMAND}"
+        raise RuntimeError(f"{detail}. {hint}")
+    try:
+        playlists = fetch_user_playlists(
+            token,
+            max_playlists=max_playlists,
+            resolve_track_counts=False,
+        )
+    except SystemExit as exc:
+        message = getattr(exc, "msg", None) or "Spotify library request failed"
+        raise RuntimeError(str(message)) from exc
     return [
         {
             "index": i,

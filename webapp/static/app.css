@@ -700,6 +700,11 @@ html[data-theme="light"] .app-header h1 {
   margin-bottom: 0.5rem;
 }
 
+/* Author display:flex would otherwise beat the hidden attribute. */
+.row[hidden] {
+  display: none;
+}
+
 .row code {
   flex: 1 1 12rem;
   font-size: 0.75rem;
