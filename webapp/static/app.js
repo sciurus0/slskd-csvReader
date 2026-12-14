@@ -10,6 +10,7 @@
   const reauthCommand = document.getElementById("reauth-command");
   const reauthRow = document.getElementById("reauth-row");
   const reauthHint = document.getElementById("reauth-hint");
+  const authAttempt = document.getElementById("auth-attempt");
   const ledRun = document.getElementById("led-run");
   const ledRunLabel = document.getElementById("led-run-label");
   const ledSpotify = document.getElementById("led-spotify");
@@ -73,6 +74,17 @@
   function showRefreshResult(text, kind) {
     showMessage(text, kind);
     if (text) message.scrollIntoView({ block: "nearest" });
+  }
+
+  function showAuthAttempt(text, kind) {
+    if (!authAttempt) return;
+    authAttempt.hidden = !text;
+    authAttempt.textContent = text || "";
+    authAttempt.className = "message" + (kind ? " " + kind : "");
+    if (text && authBanner) {
+      authBanner.hidden = false;
+      authBanner.scrollIntoView({ block: "nearest" });
+    }
   }
 
   function formatWhen(ts) {
@@ -745,27 +757,41 @@
     });
   });
 
+  function refreshAttemptText(data) {
+    if (data.ok) {
+      return data.login_launched ? "Signed in. Spotify token is ready." : "Spotify token is ready.";
+    }
+    if (data.action === "reauth" && !data.browser_login) {
+      return "Tried just now. This computer cannot open Spotify sign-in, so the saved login is still rejected.";
+    }
+    return data.detail || "Spotify token was not refreshed";
+  }
+
   async function refreshSpotifyToken() {
     const buttons = document.querySelectorAll(".refresh-spotify-token");
-    buttons.forEach((b) => { b.disabled = true; });
-    showRefreshResult("Refreshing the Spotify token. If a browser opens on this computer, sign in there.");
+    buttons.forEach((b) => {
+      if (!b.dataset.label) b.dataset.label = b.textContent.trim();
+      b.disabled = true;
+      b.textContent = "Checking…";
+    });
+    showAuthAttempt("Checking the saved Spotify login…");
     try {
       const res = await fetch("/api/spotify/token-refresh", { method: "POST" });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        showRefreshResult(data.detail || ("HTTP " + res.status), "error");
-        return;
-      }
-      if (data.ok) {
-        showRefreshResult(data.login_launched ? "Signed in. Spotify token is ready." : "Spotify token is ready.", "ok");
-      } else {
-        showRefreshResult(data.detail || "Spotify token was not refreshed", "error");
-      }
-      await refreshStatusQuiet();
+      const text = res.ok ? refreshAttemptText(data) : (data.detail || ("HTTP " + res.status));
+      const kind = data.ok ? "ok" : "error";
+      showAuthAttempt(text, kind);
+      showRefreshResult(text, kind);
+      if (res.ok) await refreshStatusQuiet();
     } catch (err) {
-      showRefreshResult(String(err), "error");
+      const text = String(err);
+      showAuthAttempt(text, "error");
+      showRefreshResult(text, "error");
     } finally {
-      buttons.forEach((b) => { b.disabled = false; });
+      buttons.forEach((b) => {
+        b.disabled = false;
+        if (b.dataset.label) b.textContent = b.dataset.label;
+      });
     }
   }
 
